@@ -1,0 +1,20 @@
+export const SCENE_PROMPT_CONFIG = Object.freeze({
+  realismAnchor: 'professional photograph, photorealistic, natural lighting, sharp focus, high detail',
+  styleSuffix: 'photorealistic, cinematic lighting, high detail',
+  maxWords: 60,
+  bannedStyleWords: [
+    'fantasy',
+    'magical',
+    'surreal',
+    'dreamy',
+    'neon',
+    'vibrant',
+    'digital art',
+    'illustration',
+    'concept art',
+    'cartoon',
+    'anime',
+    '3D render',
+    'stylized',
+  ],
+})
