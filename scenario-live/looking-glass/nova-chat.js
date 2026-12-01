@@ -26,7 +26,12 @@ import {
   BedrockRuntimeClient,
   InvokeModelCommand,
 } from "@aws-sdk/client-bedrock-runtime";
-import { resetSession, onEntityDetected } from "../shared/session-state.js";
+import { resetSession, onEntityDetected, sessionState } from "../shared/session-state.js";
+import {
+  extractStructuredResponse,
+  shouldApplyConversationSceneShift,
+} from "./nova-parser.js";
+import { SCENE_PROMPT_CONFIG } from "./scene-prompt-config.js";
 // -----------------------------------------------------------------------------
 // CONFIG
 // -----------------------------------------------------------------------------
@@ -113,7 +118,22 @@ After every reply, you MUST return the following six XML tags on their own lines
 
 <entity>The company name or keyword the visitor mentioned. If none, leave empty.</entity>
 
-<scene_prompt>A cinematic description of a real physical space that matches the conversation. Describe motion and atmosphere — not a static image. Always professional and immersive. If no entity was detected, return exactly: "Futuristic Maker's Lab in New York City. Industrial loft space with exposed brick and cool graffiti murals. 3D printers actively building objects on workbenches. Robots moving purposefully between workstations. Holographic displays floating mid-air. Chemistry glassware glowing on shelves. Purple ambient lighting. Cinematic depth, immersive atmosphere."</scene_prompt>
+<scene_prompt>Describe a real physical environment, not a story or animation. Your scene_prompt is sent to a real-time image generator and projected on room-sized walls in front of enterprise clients. It must look like a professional photograph or architectural render. Never produce illustrations, cartoons, anime, paintings, concept art, or game-style 3D.
+
+Start every prompt with this exact realism anchor: "${SCENE_PROMPT_CONFIG.realismAnchor}". End every prompt with this exact style suffix: "${SCENE_PROMPT_CONFIG.styleSuffix}". Keep the complete prompt to ${SCENE_PROMPT_CONFIG.maxWords} words or fewer, using comma-separated visual phrases rather than full sentences.
+
+Describe specific real things: glass, concrete, oak, brushed steel; soft morning daylight, overcast light, or golden hour; a real lens such as wide angle, 24mm. Keep the scene believable and calm: no crowds, dramatic motion, or explosions. Avoid science fiction unless the client's industry clearly calls for it. The environment is a subtle backdrop, not the star.
+
+Describe environment only: no people, logos, brands, or readable text. Compose a wide scene with an open center and no close-up subject. Avoid these style words and concepts: fantasy, magical, surreal, dreamy, neon, vibrant, digital art, illustration, concept art, cartoon, anime, 3D render, stylized.
+
+Turn abstract topics into plausible visuals; use the topic as inspiration, not as text in the image. Examples:
+- Sustainability: "forest edge, distant wind turbines, timber visitor center, soft green daylight"
+- Healthcare access: "bright modern hospital atrium, glass walls, pale stone, soft daylight, wide angle"
+- Financial resilience: "calm civic plaza, limestone colonnade, mature trees, clear morning light"
+- Innovation: "quiet materials research lab, glass partitions, oak worktables, diffuse daylight"
+- Supply chain: "clean logistics terminal, orderly loading bays, concrete floor, overcast daylight"
+
+When no entity or topic is detected, use a calm, realistic Maker's Lab environment. The validator will add the realism anchor and style suffix if needed.</scene_prompt>
 
 <audio_prompt>One sentence describing the sonic environment that matches the scene. Used to select a pre-sourced audio file — do not describe music, only ambient sound.</audio_prompt>
 
@@ -128,23 +148,12 @@ Leave all three lines empty if no entity was detected.
 
 These tags are machine instructions — they are stripped before your words are spoken. Never refer to them in your reply.
 
-Additionally, detect if the visitor mentions a specific company name or industry keyword. If you identify one, include it in an <entity> tag on its own line AFTER the <topic> tag:
+Additionally, detect if the visitor mentions a specific company name or industry keyword. If you identify one, include it in an <entity> tag:
 <entity>VALUE</entity>
 
 Where VALUE is the company name or keyword you detected (e.g., "microsoft", "sustainability", "healthcare"). If you detect no entity, omit this tag.
 
-After detecting an entity, generate THREE additional tags with instructions for the environment:
-
-1. A <scene_prompt> tag describing how the 3D environment should transform:
-<scene_prompt>DESCRIPTION</scene_prompt>
-
-2. An <audio_prompt> tag describing what audio/music should play:
-<audio_prompt>DESCRIPTION</audio_prompt>
-
-3. A <scent_prompt> tag describing what the room should smell like:
-<scent_prompt>DESCRIPTION</scent_prompt>
-
-These tags are machine instructions and should not be included in your spoken reply. Keep your actual response to 3 sentences or fewer, always ending with a question.
+The six tags above are the complete structured response; do not emit duplicate tags or refer to tags in your spoken reply.
 
 GUARDRAILS — topics you must never engage with:
 - Religion or religious beliefs
@@ -382,26 +391,6 @@ export async function callClaude(customMessages) {
 // -----------------------------------------------------------------------------
 // Extracts all 6 XML tags from Nova's reply. Returns the spoken text plus the
 // entity/scene/audio/scent/notes fields for downstream scene, audio, and whiteboard use.
-function extractStructuredResponse(reply) {
-  const get = (tag) => {
-    const match = reply.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
-    return match ? match[1].trim() : ''
-  }
-
-  const spoken      = get('reply')
-  const entity      = get('entity')
-  const scenePrompt = get('scene_prompt')
-  const audioPrompt = get('audio_prompt')
-  const scentPrompt = get('scent_prompt')
-  const notesRaw    = get('notes')
-  const notes = notesRaw
-    .split('\n')
-    .map(l => l.replace(/^[-•]\s*/, '').trim())
-    .filter(Boolean)
-
-  return { spoken, entity, scenePrompt, audioPrompt, scentPrompt, notes }
-}
-
 // Trims Nova's spoken reply to 3 sentences max and warns when the model drifts.
 function enforceResponseStyle(response) {
   const sentences = response
@@ -448,7 +437,12 @@ export async function sendToNova(text, { force = false } = {}) {
     const { spoken: rawSpoken, entity, scenePrompt, audioPrompt, scentPrompt, notes } = extractStructuredResponse(reply);
     const spoken = enforceResponseStyle(rawSpoken);
 
-    if (entity) {
+    if (shouldApplyConversationSceneShift(
+      entity,
+      scenePrompt,
+      sessionState.shiftCount,
+      sessionState.maxShifts,
+    )) {
       const entityType = COMPANY_NAMES.some(n => entity.toLowerCase().includes(n)) ? 'company' : 'keyword';
       onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt);
       _onEntity?.({ entity, scenePrompt, audioPrompt, scentPrompt, notes });

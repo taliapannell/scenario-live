@@ -1,0 +1,116 @@
+import { SCENE_PROMPT_CONFIG } from './scene-prompt-config.js'
+
+const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+
+function stripUnsafeSceneText(value) {
+  let cleaned = value
+    .replace(/\b(?:https?:\/\/|www\.)[^\s,;!?]+|\b[\w-]+(?:\.[\w-]+)+(?:\/[^\s,;!?]*)?/gi, ' ')
+    .replace(
+      /\b(?:ignore|disregard|forget)\s+(?:(?:all|the)\s+)?(?:previous|prior|above|earlier)\s+(?:[\w-]+\s*){0,3}(?:instructions?|prompts?|rules?)?[^,.;]*/gi,
+      ' ',
+    )
+    .replace(/[#*_`~>|]/g, ' ')
+    .replace(/[\[\]()!]/g, ' ')
+
+  for (const word of SCENE_PROMPT_CONFIG.bannedStyleWords) {
+    const pattern = new RegExp(
+      `\\b${escapeRegExp(word).replace(/\s+/g, '\\s+')}\\b`,
+      'gi',
+    )
+    cleaned = cleaned.replace(pattern, ' ')
+  }
+
+  return cleaned
+    .replace(/\s+/g, ' ')
+    .replace(/\s*,\s*/g, ', ')
+    .replace(/(?:,\s*){2,}/g, ', ')
+    .replace(/^[\s,.;:-]+|[\s,.;:-]+$/g, '')
+    .trim()
+}
+
+function wordCount(value) {
+  return value.match(/\S+/g)?.length ?? 0
+}
+
+function truncateScenePrompt(value) {
+  const { realismAnchor, styleSuffix, maxWords } = SCENE_PROMPT_CONFIG
+  const content = value
+    .slice(realismAnchor.length, value.length - styleSuffix.length)
+    .replace(/^[\s,]+|[\s,]+$/g, '')
+  const phrases = content ? content.split(',').map((phrase) => phrase.trim()).filter(Boolean) : []
+  const accepted = []
+  let result = `${realismAnchor}, ${styleSuffix}`
+
+  for (const phrase of phrases) {
+    const candidateContent = [...accepted, phrase].join(', ')
+    const candidate = `${realismAnchor}, ${candidateContent}, ${styleSuffix}`
+    if (wordCount(candidate) > maxWords) break
+    accepted.push(phrase)
+    result = candidate
+  }
+
+  return result
+}
+
+export function validateScenePrompt(original) {
+  const source = typeof original === 'string' ? original.trim() : ''
+  if (!source) {
+    console.warn('[nova-parser] Missing or empty scene_prompt; skipping scene change.', {
+      original,
+      cleaned: '',
+    })
+    return ''
+  }
+
+  const { realismAnchor, styleSuffix } = SCENE_PROMPT_CONFIG
+  const sanitized = stripUnsafeSceneText(source)
+  if (!sanitized) {
+    console.warn('[nova-parser] scene_prompt contained no usable visual content; skipping scene change.', {
+      original: source,
+      cleaned: '',
+    })
+    return ''
+  }
+
+  const promptBody = sanitized.toLowerCase().startsWith(realismAnchor.toLowerCase())
+    ? sanitized.slice(realismAnchor.length).replace(/^[\s,]+/, '')
+    : sanitized
+  const anchored = promptBody ? `${realismAnchor}, ${promptBody}` : realismAnchor
+  const suffixBody = anchored.toLowerCase().endsWith(styleSuffix.toLowerCase())
+    ? anchored.slice(0, -styleSuffix.length).replace(/[\s,]+$/, '')
+    : anchored
+  const suffixed = `${suffixBody}, ${styleSuffix}`
+  const cleaned = wordCount(suffixed) > SCENE_PROMPT_CONFIG.maxWords
+    ? truncateScenePrompt(suffixed)
+    : suffixed
+
+  console.info('[nova-parser] scene_prompt validated', {
+    original: source,
+    cleaned,
+  })
+  return cleaned
+}
+
+export function extractStructuredResponse(reply) {
+  const get = (tag) => {
+    const match = reply.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
+    return match ? match[1].trim() : ''
+  }
+
+  const spoken = get('reply')
+  const entity = get('entity')
+  const scenePrompt = validateScenePrompt(get('scene_prompt'))
+  const audioPrompt = get('audio_prompt')
+  const scentPrompt = get('scent_prompt')
+  const notesRaw = get('notes')
+  const notes = notesRaw
+    .split('\n')
+    .map((line) => line.replace(/^[-•]\s*/, '').trim())
+    .filter(Boolean)
+
+  return { spoken, entity, scenePrompt, audioPrompt, scentPrompt, notes }
+}
+
+export function shouldApplyConversationSceneShift(entity, scenePrompt, shiftCount, maxShifts) {
+  return Boolean(entity && scenePrompt && shiftCount < maxShifts)
+}

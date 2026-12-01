@@ -51,8 +51,8 @@ function onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPro
         }
         // If already company-locked, silently ignore
     } else if (entityType === "keyword") {
-        // Keyword detection: only trigger if company is not locked and we haven't hit maxShifts
-        if (!sessionState.entityLocked && sessionState.shiftCount < sessionState.maxShifts) {
+        // The Nova response parser enforces the conversation shift cap before calling here.
+        if (!sessionState.entityLocked) {
             setCurrentScene(scenePrompt, audioPrompt, scentPrompt);
             sceneHandlers.triggerScene?.(scenePrompt);
             sceneHandlers.playAudio?.(audioPrompt);
