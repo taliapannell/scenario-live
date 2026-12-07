@@ -30,6 +30,7 @@ import { createSonosControl } from "./sonos-control.js";
 import { createScentControl } from "./scent-control.js";
 import { configureSceneHandlers } from "../shared/session-state.js";
 import { configureEnvironmentBridge } from "../shared/environment-bridge.js";
+import { createNovaOrb } from "./orb/novaOrb.js";
 // -----------------------------------------------------------------------------
 // STATE FLAG (kept for the future speech/Claude trigger)
 // -----------------------------------------------------------------------------
@@ -65,7 +66,7 @@ const NODE_TEAL = new THREE.Color(0x66ffc2);
 // 1. SCENE
 // -----------------------------------------------------------------------------
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x070010); // near-black purple
+scene.background = new THREE.Color(0x000000); // pure black: the orb is the only thing on screen
 
 // -----------------------------------------------------------------------------
 // 2. CAMERA — framed for the taller, full bust.
@@ -738,7 +739,20 @@ function animate() {
   renderer.render(scene, camera);
 }
 
+// ---- Nova orb (SL-13): the orb is the only thing on screen. The old bust, stars and brain are hidden, not deleted. ----
+nova.visible = false;
+stars.visible = false;
+brain.visible = false;
+const novaOrb = createNovaOrb({
+  THREE,
+  scene,
+  onFail: () => { // video missing: bring the old scene back instead of a blank screen
+    nova.visible = true; stars.visible = true; brain.visible = true;
+    scene.background = new THREE.Color(0x070010);
+  },
+});
 animate();
+
 
 // =============================================================================
 // 12. CONNECT NOVA'S BRAIN + VOICE
@@ -759,11 +773,14 @@ initNovaChat({
   },
   onSpeaking: (isSpeaking) => {
     novaActive = isSpeaking;
+    novaOrb.setThinking(false); // speech started or ended, so Nova is no longer "thinking"
+    novaOrb.setSpeaking(isSpeaking);
   },
 });
 setSceneShiftCallback(notifySceneShiftOccurred);
 
 initHoldToTalk({
+  onListening: (on) => novaOrb.setListening(on),
   onLiveTranscript: (text) => {
     const log = document.querySelector("#nova-log");
     if (!log) return;
@@ -784,9 +801,12 @@ initHoldToTalk({
     log.scrollTop = log.scrollHeight;
   },
   onTranscript: async (text) => {
+    novaOrb.setThinking(true);
     try {
-      await sendToNova(text);
+      const spoken = await sendToNova(text);
+      if (!spoken) novaOrb.setThinking(false); // gated or empty reply: nothing will speak
     } catch (err) {
+      novaOrb.setThinking(false);
       console.error("[hold-to-talk] sendToNova failed:", err);
     }
   },
