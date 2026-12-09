@@ -94,6 +94,15 @@ const MOCK_BULLET_VARIANTS = `
 </notes>
 `.trim()
 
+const MOCK_DREAM = `
+<mode>dream</mode>
+<reply>Flying cars chasing a rainbow. Let's see it.</reply>
+<entity></entity>
+<scene_prompt>sleek flying cars soaring through a bright sky toward a vivid full rainbow, golden hour light, soft clouds, cinematic wide shot, dreamlike, highly detailed</scene_prompt>
+<audio_prompt>airy, shimmering ambient pads with soft wind, wonder and lift</audio_prompt>
+<notes>dream: flying cars + rainbow</notes>
+`.trim()
+
 // ── TEST SUITE ────────────────────────────────────────────────────────────────
 
 console.log('\n═══ T1: Entity detected (Google) ═══')
@@ -203,7 +212,7 @@ console.log('\n═══ T7: Scene prompt validation ═══')
   const truncatedContent = longPrompt
     .slice(realismAnchor.length, -styleSuffix.length)
     .replace(/^[\s,]+|[\s,]+$/g, '')
-  assert('truncation ends on a complete phrase', !/phrase-\d{2}$/.test(truncatedContent), true)
+  assert('truncation ends on a complete comma-separated phrase', /phrase-\d{2} detail$/.test(truncatedContent), true)
   assert('missing prompt cannot trigger a scene change', shouldApplyConversationSceneShift('healthcare', '', 0, 2), false)
   assert('a conversation shift is allowed below the cap', shouldApplyConversationSceneShift('healthcare', validated, 1, 2), true)
   assert('conversation shift cap is enforced', shouldApplyConversationSceneShift('healthcare', validated, 2, 2), false)
@@ -236,6 +245,51 @@ console.log('\n═══ T8: Ten client topics get compliant environment prompts
     }), true)
     console.log(`  INPUT: ${input}\n  scene_prompt: ${scenePrompt}`)
   }
+}
+
+console.log('\n═══ T7: Dream Mode <mode> tag ═══')
+{
+  const r = extractStructuredResponse(MOCK_DREAM)
+  assert('mode is "dream"',              r.mode, 'dream')
+  assert('entity is empty',              r.entity, '')
+  assert('scenePrompt keeps flying cars', r.scenePrompt, v => v.includes('flying cars'))
+  assert('scenePrompt keeps rainbow',     r.scenePrompt, v => v.includes('rainbow'))
+  assert('dream prompt is validated',     r.scenePrompt, v => v.startsWith(`${SCENE_PROMPT_CONFIG.realismAnchor},`))
+  assert('dream prompt gets style suffix', r.scenePrompt, v => v.endsWith(SCENE_PROMPT_CONFIG.styleSuffix))
+  assert('missing scent_prompt → empty',  r.scentPrompt, '')
+  assert('uppercase DREAM → dream',       extractStructuredResponse('<mode> DREAM </mode>').mode, 'dream')
+  assert('explicit conversation',         extractStructuredResponse('<mode>conversation</mode>').mode, 'conversation')
+  assert('missing mode → conversation',   extractStructuredResponse(MOCK_ENTITY).mode, 'conversation')
+  assert('invalid mode → conversation',   extractStructuredResponse('<mode>nightmare</mode>').mode, 'conversation')
+  assert('no tags at all → conversation', extractStructuredResponse(MOCK_MISSING_TAGS).mode, 'conversation')
+}
+
+console.log('\n═══ T8: <dream_edit> tag ═══')
+{
+  const edit = '<mode>dream</mode>\n<dream_edit>yes</dream_edit>\n<scene_prompt>flying cars, rainbow, night sky</scene_prompt>'
+  assert('dream + yes → edit',               extractStructuredResponse(edit).dreamEdit, true)
+  assert('dream + no → new dream',           extractStructuredResponse('<mode>dream</mode><dream_edit>no</dream_edit>').dreamEdit, false)
+  assert('dream + missing tag → new dream',  extractStructuredResponse(MOCK_DREAM).dreamEdit, false)
+  assert('dream + garbage → new dream',      extractStructuredResponse('<mode>dream</mode><dream_edit>maybe</dream_edit>').dreamEdit, false)
+  assert('conversation + yes → not an edit', extractStructuredResponse('<mode>conversation</mode><dream_edit>yes</dream_edit>').dreamEdit, false)
+}
+
+console.log('\n═══ T9: Dream style override ═══')
+{
+  const dream = extractStructuredResponse(`
+    <mode>dream</mode>
+    <scene_prompt>watercolor painting of a quiet harbor at dawn, soft washes of blue and gold</scene_prompt>
+  `)
+  assert('explicit watercolor style is preserved', dream.scenePrompt, (value) => /watercolor/i.test(value))
+  assert('explicit painting style is preserved', dream.scenePrompt, (value) => /painting/i.test(value))
+  assert('explicit style overrides realism anchor', dream.scenePrompt.startsWith(SCENE_PROMPT_CONFIG.realismAnchor), false)
+  assert('explicit style overrides realism suffix', dream.scenePrompt.endsWith(SCENE_PROMPT_CONFIG.styleSuffix), false)
+
+  const defaultDream = extractStructuredResponse(
+    '<mode>dream</mode><scene_prompt>flying cars above a quiet city</scene_prompt>',
+  )
+  assert('dream without explicit style keeps realism anchor', defaultDream.scenePrompt.startsWith(`${SCENE_PROMPT_CONFIG.realismAnchor},`), true)
+  assert('dream without explicit style keeps realism suffix', defaultDream.scenePrompt.endsWith(SCENE_PROMPT_CONFIG.styleSuffix), true)
 }
 
 console.log(`\n──────────────`)
