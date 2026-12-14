@@ -758,6 +758,7 @@ const novaOrb = createNovaOrb({
     scene.background = new THREE.Color(0x070010);
   },
 });
+window.novaOrb = novaOrb;
 animate();
 
 
@@ -783,6 +784,7 @@ initNovaChat({
     novaOrb.setThinking(false); // speech started or ended, so Nova is no longer "thinking"
     novaOrb.setSpeaking(isSpeaking);
   },
+  onWord: (len) => novaOrb.setWord(len),
 });
 setSceneShiftCallback(notifySceneShiftOccurred);
 setDreamShiftCallback(notifySceneShiftOccurred);

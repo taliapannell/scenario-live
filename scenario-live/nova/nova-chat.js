@@ -11,7 +11,7 @@
 //   4. Speaks the reply with the Web Speech API, and toggles onSpeaking(true/
 //      false) so the avatar's particles/bloom react while she talks.
 //
-// It exposes ONE function, initNovaChat({ onEntity, onSpeaking }), which main.js
+// It exposes ONE function, initNovaChat({ onEntity, onSpeaking, onWord }), which main.js
 // calls and wires to the scene/audio/whiteboard handlers and the novaActive flag.
 //
 // ⚠️ SECURITY NOTE (read this): the AWS credentials below (VITE_AWS_ACCESS_KEY_ID
@@ -225,6 +225,7 @@ const messages = [];
 // reach them without being inside buildDebugUI's closure.
 let _onEntity = null;
 let _onSpeaking = null;
+let _onWord = null;
 
 // Gate: Bedrock calls are blocked until enableBedrock() is called.
 // Opened on first hold-to-talk press (IDLE → ACTIVE transition).
@@ -411,7 +412,7 @@ export function interruptNovaSpeech(onSpeaking) {
 
 // speak(): say `text` aloud. onStart/onEnd let the caller flip novaActive so
 // the avatar reacts while she's talking.
-function speak(text, { onStart, onEnd } = {}) {
+function speak(text, { onStart, onEnd, onWord } = {}) {
   if (!("speechSynthesis" in window) || !text) {
     // No TTS available — still log the line and fire the callbacks so the visual state is sane.
     logLine("Nova", text);
@@ -431,7 +432,13 @@ function speak(text, { onStart, onEnd } = {}) {
   utterance.pitch = 1.05; // a touch brighter — Nova's voice
   utterance.onboundary = (event) => {
     if (currentUtterance !== utterance) return;
-    logLine("Nova", text.slice(0, event.charIndex + (event.charLength || 0)), "nova");
+    const nextText = text.slice(0, event.charIndex + (event.charLength || 0)).replace(/\s+/g, ' ').trim();
+    if (nextText) logLine("Nova", nextText, "nova");
+    const boundaryText = event.charLength
+      ? text.slice(event.charIndex, event.charIndex + event.charLength)
+      : text.slice(event.charIndex).match(/^\S+/)?.[0] || "";
+    const wordLength = boundaryText.replace(/[^\p{L}\p{N}]/gu, "").length;
+    if (wordLength > 0) onWord?.(wordLength);
   };
   utterance.onstart = () => {
     onStart && onStart();
@@ -696,6 +703,7 @@ async function runTurn(trimmed, speechEndedAt) {
     speak(spoken, {
       onStart:  () => _onSpeaking?.(true),
       onEnd:    () => _onSpeaking?.(false),
+      onWord:   (len) => _onWord?.(len),
     });
 
     return spoken;
@@ -712,9 +720,10 @@ async function runTurn(trimmed, speechEndedAt) {
 //   detects a company/keyword; wires to scene, audio, and whiteboard handlers.
 // onSpeaking(isSpeaking) → called true when Nova starts talking, false when done.
 // =============================================================================
-export function initNovaChat({ onEntity, onSpeaking }) {
+export function initNovaChat({ onEntity, onSpeaking, onWord }) {
   _onEntity = onEntity;
   _onSpeaking = onSpeaking;
+  _onWord = onWord;
   buildDebugUI();
   // Set up speaker routing in the background (no-op without VITE_NOVA_SPEAKER).
   setupDedicatedSpeaker();

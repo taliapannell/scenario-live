@@ -288,7 +288,8 @@ function buildRecognition() {
       return;
     }
 
-    console.warn('[hold-to-talk] SpeechRecognition error:', e.error);
+    const { error, message } = e;
+    console.warn('[hold-to-talk] SpeechRecognition error:', { error, message });
     setHoldState(null);
     syncButtonClass();
     pendingTranscript = '';
