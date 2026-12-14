@@ -26,6 +26,9 @@ uniform float uLightHalf;  // half-width of the reduced wedge, radians
 uniform float uLightSoft;  // soft edge of the wedge, radians
 uniform float uLightFloor; // share of the drift the light keeps: 0 = frozen, 1 = same as the liquid
 uniform float uDebug;      // dev only: 1 = tint the sliding zone green
+uniform float uSpin;       // rigid spin angle of the band and light, radians (counter-clockwise)
+uniform float uSpinIn;     // full spin inside this radius (orb radii)
+uniform float uSpinOut;    // no spin past this radius (orb radii; the hairline stays put)
 uniform vec3  uHaloColor;  // raw sRGB glow colour
 
 varying vec2 vUv;
@@ -48,7 +51,8 @@ void main() {
   sw *= mix(uLightFloor, 1.0, smoothstep(uLightHalf, uLightHalf + uLightSoft, d));
 
   // Rotate the sampling position by the weighted slide angle
-  float a  = uSlide * sw;
+  float sp = 1.0 - smoothstep(uSpinIn, uSpinOut, q);
+  float a  = uSlide * sw - uSpin * sp;
   float ca = cos(a), sa = sin(a);
   vec2  ss = vec2(ca * src.x - sa * src.y, sa * src.x + ca * src.y);
 
@@ -78,5 +82,4 @@ void main() {
   c += vec3(0.0, 0.12, 0.0) * sw * uDebug;
 
   gl_FragColor = vec4(c, 1.0);
-  #include <colorspace_fragment>
 }

@@ -51,9 +51,14 @@ const LIGHT_DEG   = 40;   // centre of the big streak (upper right)
 const LIGHT_HALF  = 45;   // half-width of the reduced wedge
 const LIGHT_SOFT  = 25;   // soft edge back to full slide
 const LIGHT_FLOOR = 0.4;  // 0 = light frozen, 1 = light drifts like the liquid
+const SPIN_DEG_PER_S  = 18;   // slow spin while speaking, counter-clockwise (thinking loop's light is about 104)
+const SPIN_HOME_LAMBDA = 1.5; // 1/s: how fast the spin eases to a whole turn after speaking
 
 const HOLD_S      = 5.0;     // the held frame used for Idle / Voice
 const HOLD_WINDOW = 0.25;    // s: how late after HOLD_S we still catch the stop when leaving Thinking
+const RATE_LAMBDA = 4.0;     // 1/s: how fast the loop eases to a stop when Thinking ends (and back to speed when it starts)
+const RATE_MIN    = 0.1;     // slowest playback rate before the loop pauses
+const SPEAK_RATE  = 0.2;     // loop playback speed while speaking (1 = thinking speed)
 
 // Listening (push-to-talk held): the idle breath, deeper and brighter, no voice pulse
 const HAZE_LISTEN_MIN  = 0.90;  // haze at exhale (idle 0.70)
@@ -79,7 +84,7 @@ export function createRingOrb({ THREE, scene, uniforms, onFail }) {
   video.crossOrigin = 'anonymous';
 
   const tex = new THREE.VideoTexture(video);
-  tex.colorSpace = THREE.SRGBColorSpace;
+  tex.colorSpace = THREE.NoColorSpace;
   tex.minFilter = THREE.LinearFilter;
   tex.magFilter = THREE.LinearFilter;
   tex.generateMipmaps = false;
@@ -109,6 +114,9 @@ export function createRingOrb({ THREE, scene, uniforms, onFail }) {
     uLightSoft:  { value: LIGHT_SOFT * DEG },
     uLightFloor: { value: LIGHT_FLOOR },
     uDebug:      { value: 0 },
+    uSpin:       { value: 0 },
+    uSpinIn:     { value: 0.95 },
+    uSpinOut:    { value: 0.985 },
     uHaloColor:  { value: new THREE.Vector3(0.356, 0, 1) },
   };
 
@@ -138,9 +146,11 @@ export function createRingOrb({ THREE, scene, uniforms, onFail }) {
   let wanted = false;    // ring look is the active look
   let thinking = false;  // Thinking requested
   let stopping = false;  // Thinking ended: play on to HOLD_S, then pause
+  let rate = 1;          // current loop playback speed (eased)
 
   // Slide phases are ACCUMULATED (phase += speed * dt), so speed changes never make the drift jump
   let p1 = 0, p2 = 1.7, lastT = null;
+  let spinAngle = 0;
 
   mesh.onBeforeRender = () => {
     const t     = shared('uTime');
@@ -187,18 +197,30 @@ export function createRingOrb({ THREE, scene, uniforms, onFail }) {
                  + speak * (SLIDE_IDLE_DEG + (SLIDE_SPEAK_DEG - SLIDE_IDLE_DEG) * low);
     const wave = 0.6 * Math.sin(p1) + 0.4 * Math.sin(p2); // peak is at most 1
     u.uSlide.value = (ampDeg + listen * LISTEN_SLIDE_DEG) * wave * DEG;
+    // Rigid spin while speaking; when speaking fades, ease to the nearest whole turn so the light returns home
+    spinAngle += SPIN_DEG_PER_S * DEG * speak * dt;
+    const spinHome = Math.round(spinAngle / (2 * Math.PI)) * 2 * Math.PI;
+    spinAngle += (spinHome - spinAngle) * (1 - Math.exp(-SPIN_HOME_LAMBDA * (1 - speak) * dt));
+    spinAngle %= 2 * Math.PI * 100;
+    u.uSpin.value = spinAngle;
 
-    // Leaving Thinking: keep playing until the held frame comes round, then stop there
-    if (stopping && !video.paused) {
-      const ct = video.currentTime;
-      if (ct >= HOLD_S && ct < HOLD_S + HOLD_WINDOW) {
+    // Loop speed eases toward full speed while Thinking and toward a stop when it ends (no waiting for a held frame)
+    if (!video.paused) {
+      const target = thinking ? 1 : (speak > 0.05 ? SPEAK_RATE : 0);
+      rate += (target - rate) * (1 - Math.exp(-RATE_LAMBDA * dt));
+      const r = Math.max(RATE_MIN, rate);
+      if (Math.abs(video.playbackRate - r) > 0.01) video.playbackRate = r;
+      if (target === 0 && rate < RATE_MIN * 1.2) {
         video.pause();
-        video.currentTime = HOLD_S; // tiny correction (under one render frame) so the held frame is exact
-        stopping = false;
-        console.log('[ringOrb] thinking off, parked at', HOLD_S, 's');
+        refreshFrames = 12;
+        console.log('[ringOrb] thinking off, stopped at', video.currentTime.toFixed(2), 's');
       }
     }
 
+    if (wanted && !thinking && speak > 0.05 && video.paused) {
+      rate = RATE_MIN; video.playbackRate = RATE_MIN;
+      video.play().catch(err => console.warn('[ringOrb] play blocked:', err));
+    }
     if (refreshFrames > 0 && video.readyState >= 2) { tex.needsUpdate = true; refreshFrames--; }
   };
 
@@ -215,6 +237,7 @@ export function createRingOrb({ THREE, scene, uniforms, onFail }) {
 
   function play() {
     stopping = false;
+    if (video.paused) { rate = RATE_MIN; video.playbackRate = RATE_MIN; }
     video.play().catch(err => console.warn('[ringOrb] play blocked:', err));
   }
 
@@ -239,8 +262,6 @@ export function createRingOrb({ THREE, scene, uniforms, onFail }) {
       console.log('[ringOrb] thinking', thinking ? 'on' : 'off');
       if (!wanted) return;
       if (thinking) play();
-      else if (video.paused) park();
-      else stopping = true;
     },
     // True while Thinking has ended but the loop is still playing on to the held frame
     isSettling() { return stopping; },
