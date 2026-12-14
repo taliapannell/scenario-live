@@ -120,16 +120,20 @@ export function extractStructuredResponse(reply) {
   const dreamEdit = mode === 'dream' && get('dream_edit').toLowerCase() === 'yes'
   const spoken = get('reply')
   const entity = get('entity')
+  const topicValue = get('topic').toLowerCase()
+  const topic = ['sustainability', 'operations', 'innovation', 'default'].includes(topicValue)
+    ? topicValue
+    : 'default'
   const scenePrompt = validateScenePrompt(get('scene_prompt'), { mode })
   const audioPrompt = get('audio_prompt')
-  const scentPrompt = get('scent_prompt')
+  const scentPrompt = get('scent') || get('scent_prompt')
   const notesRaw = get('notes')
   const notes = notesRaw
     .split('\n')
     .map((line) => line.replace(/^[-•]\s*/, '').trim())
     .filter(Boolean)
 
-  return { mode, dreamEdit, spoken, entity, scenePrompt, audioPrompt, scentPrompt, notes }
+  return { mode, dreamEdit, spoken, entity, topic, scenePrompt, audioPrompt, scentPrompt, notes }
 }
 
 export function shouldApplyConversationSceneShift(entity, scenePrompt, shiftCount, maxShifts) {
