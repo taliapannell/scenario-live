@@ -272,7 +272,7 @@ function buildRecognition() {
       return;
     }
 
-    console.warn('[hold-to-talk] SpeechRecognition error:', e.error);
+    console.warn('[hold-to-talk] SpeechRecognition error:', e);
     setHoldState(null);
     syncButtonClass();
     pendingTranscript = '';
