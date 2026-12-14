@@ -9,10 +9,10 @@
  *   npm run scent-bridge
  *
  * Env (all optional):
- *   OLORAMA_IP          device IP or subnet broadcast (192.168.10.28)
+ *   OLORAMA_IP          device IP or subnet broadcast (192.168.10.30)
  *   OLORAMA_PORT        device UDP port (default 5010)
- *   OLORAMA_INTENSITY   diffusion ms, 100–500 (default 200)
- *   OLORAMA_FAN_MS      fan time ms, 4000–7000 recommended (default 4000)
+ *   OLORAMA_INTENSITY   diffusion ms, 100–500 (default 500, the max)
+ *   OLORAMA_FAN_MS      fan time ms, 1000–9000 (default 9000, the max — fills the room)
  *   SCENT_BRIDGE_PORT   HTTP port for this relay (default 5011)
  *
  * Endpoint:
@@ -22,10 +22,10 @@
 const http = require("http");
 const dgram = require("dgram");
 
-const OLORAMA_IP = process.env.OLORAMA_IP || "192.168.10.28";
+const OLORAMA_IP = process.env.OLORAMA_IP || "192.168.10.30";
 const OLORAMA_PORT = Number(process.env.OLORAMA_PORT || 5010);
-const INTENSITY = clamp(Number(process.env.OLORAMA_INTENSITY || 200), 100, 500);
-const FAN_MS = clamp(Number(process.env.OLORAMA_FAN_MS || 4000), 1000, 9000);
+const INTENSITY = clamp(Number(process.env.OLORAMA_INTENSITY || 500), 100, 500);
+const FAN_MS = clamp(Number(process.env.OLORAMA_FAN_MS || 9000), 1000, 9000);
 const PORT = Number(process.env.SCENT_BRIDGE_PORT || 5011);
 
 function clamp(value, min, max) {

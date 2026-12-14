@@ -173,6 +173,8 @@ When no entity or topic is detected, use a calm, realistic Maker's Lab environme
 
 <scent_prompt>A short comma-separated list of the scents in the scene (e.g. "Rain-dampened concrete, exhaust, street food"). Used to select a scent cartridge — describe smells only, nothing else.</scent_prompt>
 
+<mode>Use conversation for normal room shifts. Use dream when the visitor explicitly requests a dream-like, fantastical, or imagined environment. Otherwise return conversation.</mode>
+
 <notes>
 - A relevant fact or insight about the detected entity
 - An Accenture or Maker's Lab angle on that entity
@@ -673,14 +675,16 @@ async function runTurn(trimmed, speechEndedAt) {
         _onDreamShift?.(); // resets the auto-shift timer so it doesn't paint over the dream
         logDreamTiming(speechEndedAt, claudeDoneAt, sceneRequest, dreamEdit);
       }
-    } else if (shouldApplyConversationSceneShift(
+    } else if (!sessionState.entityLocked && shouldApplyConversationSceneShift(
       entity,
       scenePrompt,
       sessionState.shiftCount,
       sessionState.maxShifts,
     )) {
       const entityType = isCompanyEntity(entity) ? 'company' : 'keyword';
-      onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt);
+      onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt, {
+        responseArrivedAt: claudeDoneAt,
+      });
       _onEntity?.({ entity, scenePrompt, audioPrompt, scentPrompt, notes });
       _onSceneShift?.(); // restarts the auto-shift countdown; onEntityDetected did the shift
 

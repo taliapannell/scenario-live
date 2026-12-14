@@ -11,6 +11,7 @@ const sessionState = {
 };
 
 let sceneHandlers = {
+    updateEnvironment: null,
     triggerScene: null,
     playAudio: null,
     releaseScent: null,
@@ -35,7 +36,17 @@ function getDefaultScene() {
     return { ...defaultScene };
 }
 
-function onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt) {
+function updateEnvironment(scenePrompt, audioPrompt, responseArrivedAt) {
+    if (sceneHandlers.updateEnvironment) {
+        sceneHandlers.updateEnvironment({ scenePrompt, audioPrompt, responseArrivedAt });
+        return;
+    }
+
+    sceneHandlers.triggerScene?.(scenePrompt);
+    sceneHandlers.playAudio?.(audioPrompt);
+}
+
+function onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt, { responseArrivedAt } = {}) {
     if (!entity) {
         return;  // No entity — do nothing
     }
@@ -46,8 +57,7 @@ function onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPro
             sessionState.entityLocked = true;
             sessionState.currentEntity = entity;
             setCurrentScene(scenePrompt, audioPrompt, scentPrompt);
-            sceneHandlers.triggerScene?.(scenePrompt);
-            sceneHandlers.playAudio?.(audioPrompt);
+            updateEnvironment(scenePrompt, audioPrompt, responseArrivedAt);
             sceneHandlers.releaseScent?.(scentPrompt, entity);
             sessionState.shiftCount++;
             clearDream();
@@ -57,8 +67,7 @@ function onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPro
         // The Nova response parser enforces the conversation shift cap before calling here.
         if (!sessionState.entityLocked) {
             setCurrentScene(scenePrompt, audioPrompt, scentPrompt);
-            sceneHandlers.triggerScene?.(scenePrompt);
-            sceneHandlers.playAudio?.(audioPrompt);
+            updateEnvironment(scenePrompt, audioPrompt, responseArrivedAt);
             sceneHandlers.releaseScent?.(scentPrompt, entity);
             sessionState.shiftCount++;
             clearDream();
