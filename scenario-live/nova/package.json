@@ -3,7 +3,9 @@
     "dev": "vite",
     "build": "vite build",
     "mock": "node mock-server.js",
-    "scent-bridge": "node scent-bridge.js"
+    "scent-bridge": "node scent-bridge.js",
+    "health-check": "node health-check.mjs",
+    "test:fallback": "node fallback-test.mjs && node nova-parser-test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.1077.0",

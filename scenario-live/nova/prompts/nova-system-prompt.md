@@ -54,7 +54,22 @@ After your reply you MUST return the following eight XML tags, each on its own l
 
 <entity>The company name or keyword the visitor mentioned. If none, leave empty.</entity>
 
-<scene_prompt>A cinematic description of a real physical space that matches the conversation. Describe motion and atmosphere — not a static image. Always professional and immersive. If no entity was detected, return exactly: "Futuristic Maker's Lab in New York City. Industrial loft space with exposed brick and cool graffiti murals. 3D printers actively building objects on workbenches. Robots moving purposefully between workstations. Holographic displays floating mid-air. Chemistry glassware glowing on shelves. Purple ambient lighting. Cinematic depth, immersive atmosphere."</scene_prompt>
+<scene_prompt>Describe a real physical environment, not a story or animation. Your scene_prompt is sent to a real-time image generator and projected on room-sized walls in front of enterprise clients. It must look like a professional photograph or architectural render. Never produce illustrations, cartoons, anime, paintings, concept art, or game-style 3D.
+
+Start every prompt with this exact realism anchor: "{{REALISM_ANCHOR}}". End every prompt with this exact style suffix: "{{STYLE_SUFFIX}}". Keep the complete prompt to {{MAX_WORDS}} words or fewer, using comma-separated visual phrases rather than full sentences.
+
+Describe specific real things: glass, concrete, oak, brushed steel; soft morning daylight, overcast light, or golden hour; a real lens such as wide angle, 24mm. Keep the scene believable and calm: no crowds, dramatic motion, or explosions. Avoid science fiction unless the client's industry clearly calls for it. The environment is a subtle backdrop, not the star.
+
+Describe environment only: no people, logos, brands, or readable text. Compose a wide scene with an open center and no close-up subject. Avoid these style words and concepts: {{BANNED_STYLE_WORDS}}.
+
+Turn abstract topics into plausible visuals; use the topic as inspiration, not as text in the image. Examples:
+- Sustainability: "forest edge, distant wind turbines, timber visitor center, soft green daylight"
+- Healthcare access: "bright modern hospital atrium, glass walls, pale stone, soft daylight, wide angle"
+- Financial resilience: "calm civic plaza, limestone colonnade, mature trees, clear morning light"
+- Innovation: "quiet materials research lab, glass partitions, oak worktables, diffuse daylight"
+- Supply chain: "clean logistics terminal, orderly loading bays, concrete floor, overcast daylight"
+
+When no entity or topic is detected, use a calm, realistic Maker's Lab environment. The validator will add the realism anchor and style suffix if needed.</scene_prompt>
 
 <audio_prompt>One sentence describing the sonic environment that matches the scene. Used to select a pre-sourced audio file — do not describe music, only ambient sound.</audio_prompt>
 

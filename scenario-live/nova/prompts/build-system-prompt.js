@@ -12,6 +12,8 @@
 // Keep prompt WORDING in the .md. Keep prompt PLUMBING here.
 // =============================================================================
 
+import { SCENE_PROMPT_CONFIG } from '../scene-prompt-config.js'
+
 // The four values the <topic> tag is allowed to return. These map 1:1 to
 // TOPIC_COLORS in main.js — adding one here means adding a colour there.
 export const VALID_TOPICS = ['sustainability', 'operations', 'innovation', 'default']
@@ -35,16 +37,23 @@ Additional context: ${preSession.contextNotes || 'None provided'}
 Use this information naturally. Do not announce that you were briefed — let it shape how you speak, what examples you reach for, and how you frame ideas. If the client mentions their company or industry, engage with it specifically rather than generically.`
 }
 
-// Renders the final system prompt: the .md with {{CLIENT_CONTEXT}} replaced.
+// Renders the final system prompt: the .md with its placeholders replaced.
+//
+// The scene tokens come from SCENE_PROMPT_CONFIG, which validateScenePrompt()
+// in nova-parser.js also reads. The prompt tells Nova to use that exact anchor
+// and suffix and the validator then enforces them, so both sides MUST read the
+// same constant — hard-coding either one here would let them drift apart and
+// make the validator silently rewrite every scene Nova produces.
 export function renderSystemPrompt(template, preSession) {
-  return template.replace(CLIENT_CONTEXT_TOKEN, buildClientContext(preSession)).trim()
-}
+  const { realismAnchor, styleSuffix, maxWords, bannedStyleWords } = SCENE_PROMPT_CONFIG
 
-// Pulls the verbatim fallback scene out of the prompt text so tests can assert
-// against it without a second copy drifting out of sync with the .md.
-export function extractDefaultScene(template) {
-  const match = template.match(/return exactly: "([^"]+)"/)
-  return match ? match[1] : ''
+  return template
+    .replace(CLIENT_CONTEXT_TOKEN, buildClientContext(preSession))
+    .replace('{{REALISM_ANCHOR}}', realismAnchor)
+    .replace('{{STYLE_SUFFIX}}', styleSuffix)
+    .replace('{{MAX_WORDS}}', String(maxWords))
+    .replace('{{BANNED_STYLE_WORDS}}', bannedStyleWords.join(', '))
+    .trim()
 }
 
 // Normalises whatever the model put in <topic> to a value main.js can use.

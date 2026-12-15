@@ -11,8 +11,24 @@ offline test all pick it up.
 | File | What it is |
 | --- | --- |
 | `nova-system-prompt.md` | The prompt itself. The only file to edit when changing how Nova behaves. |
-| `build-system-prompt.js` | Plumbing — injects the pre-session brief, validates the topic value. No prompt wording. |
+| `build-system-prompt.js` | Plumbing — injects the pre-session brief and the scene contract, validates the topic value. No prompt wording. |
 | `nova-prompt.js` | Browser loader (`?raw`, Vite only). `nova-chat.js` imports `buildSystemPrompt` from here. |
+
+## Placeholders
+
+`renderSystemPrompt()` fills these in; none may survive into the final prompt
+(T10 asserts that):
+
+| Token | Source |
+| --- | --- |
+| `{{CLIENT_CONTEXT}}` | The pre-session brief, or a neutral fallback. |
+| `{{REALISM_ANCHOR}}` · `{{STYLE_SUFFIX}}` · `{{MAX_WORDS}}` · `{{BANNED_STYLE_WORDS}}` | `scene-prompt-config.js` |
+
+The scene tokens matter more than they look. The prompt tells Nova to open and
+close every `scene_prompt` with that exact anchor and suffix, and
+`validateScenePrompt()` in `nova-parser.js` then enforces them. Both read the
+same `SCENE_PROMPT_CONFIG`, so they cannot drift — hard-code either side and the
+validator will silently rewrite every scene Nova produces.
 
 Node scripts can't use Vite's `?raw`, so they read the `.md` with `fs` and call
 `renderSystemPrompt(template, preSession)` from `build-system-prompt.js`. Either
@@ -49,6 +65,10 @@ Accenture purple). `normaliseTopic()` lower-cases and trims whatever the model
 returned and falls back to `default` for anything unrecognised, so an off-script
 value can never reach `setTopic()`. **Adding a fifth topic means adding it in
 three places:** the `.md`, `VALID_TOPICS`, and `TOPIC_COLORS`.
+
+Unlike the scene, the colour is **not** gated on an entity or a scene shift.
+Claude reports a topic every turn and Nova retints whenever the subject moves,
+including while the scene is locked to a company.
 
 ## Testing a prompt change
 

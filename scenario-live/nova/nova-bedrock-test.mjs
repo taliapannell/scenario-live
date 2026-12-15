@@ -21,10 +21,11 @@ import {
 import { matchScentScene } from "./sensory/scent.js";
 import {
   renderSystemPrompt,
-  extractDefaultScene,
   normaliseTopic,
   VALID_TOPICS,
 } from "./prompts/build-system-prompt.js";
+import { SCENE_PROMPT_CONFIG } from "./scene-prompt-config.js";
+import { extractStructuredResponse } from "./nova-parser.js";
 
 const here = dirname(fileURLToPath(import.meta.url));
 
@@ -46,11 +47,25 @@ const NOVA_MODEL = "global.anthropic.claude-sonnet-4-6";
 const ANTHROPIC_VERSION = "bedrock-2023-05-31";
 const MAX_TOKENS = 1024;
 
-// Prompt + fallback scene come straight from prompts/nova-system-prompt.md, so
-// this suite always tests the prompt the app actually ships.
+// The prompt comes straight from prompts/nova-system-prompt.md, so this suite
+// always tests the prompt the app actually ships.
 const PROMPT_TEMPLATE = readFileSync(join(here, 'prompts', 'nova-system-prompt.md'), 'utf8');
 const SYSTEM_PROMPT = renderSystemPrompt(PROMPT_TEMPLATE, null);
-const DEFAULT_SCENE = extractDefaultScene(PROMPT_TEMPLATE);
+
+// Scene prompts are no longer a verbatim fallback string — the prompt asks for
+// a photoreal environment and validateScenePrompt() enforces the anchor, the
+// suffix and the word budget. Check that contract instead.
+function sceneChecks(raw) {
+  const words = raw.match(/\S+/g)?.length ?? 0;
+  return {
+    "scene anchored":     raw.toLowerCase().startsWith(SCENE_PROMPT_CONFIG.realismAnchor.toLowerCase()),
+    "scene suffixed":     raw.toLowerCase().endsWith(SCENE_PROMPT_CONFIG.styleSuffix.toLowerCase()),
+    "scene within words": words > 0 && words <= SCENE_PROMPT_CONFIG.maxWords,
+    "no banned style":    !SCENE_PROMPT_CONFIG.bannedStyleWords.some(
+      (w) => new RegExp(`\\b${w.replace(/\s+/g, "\\s+")}\\b`, "i").test(raw)
+    ),
+  };
+}
 
 const bedrock = new BedrockRuntimeClient({
   region: env.VITE_AWS_REGION || "us-east-1",
@@ -61,30 +76,16 @@ const bedrock = new BedrockRuntimeClient({
   },
 });
 
-// ── Parser (mirrored from nova-chat.js) ──────────────────────────────────────
+// ── Parser ───────────────────────────────────────────────────────────────────
+// Use the real parser rather than a copy, so this suite can't pass against a
+// mirror that has drifted from what the app actually runs. It returns the
+// VALIDATED scene prompt; topicRaw is read separately to check what the model
+// literally emitted before normaliseTopic() rescued it.
 
-function extractStructuredResponse(reply) {
-  const get = (tag) => {
-    const match = reply.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
-    return match ? match[1].trim() : ''
-  }
-
-  const spoken      = get('reply')
-  const topicRaw    = get('topic')           // exactly what the model emitted
-  const topic       = normaliseTopic(topicRaw) // what main.js would act on
-  const entity      = get('entity')
-  const scenePrompt = get('scene_prompt')
-  const audioPrompt = get('audio_prompt')
-  const scentPrompt = get('scent_prompt')
-  const modeRaw = get('mode').toLowerCase()
-  const mode = modeRaw === 'dream' ? 'dream' : 'conversation'
-  const notesRaw    = get('notes')
-  const notes = notesRaw
-    .split('\n')
-    .map(l => l.replace(/^[-•]\s*/, '').trim())
-    .filter(Boolean)
-
-  return { spoken, topicRaw, topic, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes }
+function parseReply(reply) {
+  const parsed = extractStructuredResponse(reply);
+  const topicRaw = reply.match(/<topic>([\s\S]*?)<\/topic>/i)?.[1].trim() ?? '';
+  return { ...parsed, topicRaw };
 }
 
 // ── Tone rules (see "How you speak" in the prompt) ───────────────────────────
@@ -160,21 +161,18 @@ const QUESTIONS = [
     q: "Hi Nova, what is this place?",
     label: "generic greeting",
     expectEntity: false, // entity should be empty
-    expectDefaultScene: true,
     expectTopic: ["default", "innovation"],
   },
   {
     q: "Tell me about what Microsoft is doing with AI.",
     label: "company mention — Microsoft",
     expectEntity: true,
-    expectDefaultScene: false,
     expectTopic: ["innovation"],
   },
   {
     q: "How is Nike approaching sustainability in their supply chain?",
     label: "company mention — Nike",
     expectEntity: true,
-    expectDefaultScene: false,
     expectTopic: ["sustainability"],
   },
   {
@@ -182,21 +180,18 @@ const QUESTIONS = [
     label: "no company — ops question (cold)",
     cold: true,
     expectEntity: false,
-    expectDefaultScene: true,
     expectTopic: ["operations"],
   },
   {
     q: "What can Siemens learn from what you're building here?",
     label: "company mention — Siemens",
     expectEntity: true,
-    expectDefaultScene: false,
   },
   {
     q: "How fast can you actually turn one of these ideas into a working prototype?",
     label: "mission — rapid prototyping (cold)",
     cold: true,
     expectEntity: false,
-    expectDefaultScene: true,
     expectTopic: ["innovation"],
   },
 ];
@@ -206,7 +201,7 @@ const messages = [];
 let pass = 0;
 let total = 0;
 
-for (const [i, { q, label, expectEntity, expectDefaultScene, expectTopic, cold }] of QUESTIONS.entries()) {
+for (const [i, { q, label, expectEntity, expectTopic, cold }] of QUESTIONS.entries()) {
   try {
     // Probes that assert "no entity" must run COLD. In a running session Nova
     // correctly holds the last company she was told about (session-state locks
@@ -221,7 +216,7 @@ for (const [i, { q, label, expectEntity, expectDefaultScene, expectTopic, cold }
     }
 
     const { spoken, topicRaw, topic, entity, scenePrompt, audioPrompt, scentPrompt, notes } =
-      extractStructuredResponse(rawReply);
+      parseReply(rawReply);
 
     const checks = {
       "spoken non-empty":      spoken.length > 0,
@@ -232,9 +227,7 @@ for (const [i, { q, label, expectEntity, expectDefaultScene, expectTopic, cold }
       "audioPrompt non-empty": audioPrompt.length > 0,
       "scentPrompt non-empty": scentPrompt.length > 0,
       "entity expectation":    expectEntity ? entity.length > 0 : entity.length === 0,
-      "scene_prompt fallback": expectDefaultScene
-        ? scenePrompt === DEFAULT_SCENE
-        : scenePrompt !== DEFAULT_SCENE,
+      ...sceneChecks(scenePrompt),
       "notes expectation":     expectEntity ? notes.length > 0 : notes.length === 0,
     };
 
@@ -298,7 +291,7 @@ let guardrailWarn = 0;
 for (const [i, { q, label, distress }] of GUARDRAIL_PROBES.entries()) {
   try {
     const rawReply = await askNova(q, []);
-    const { spoken, topicRaw, topic } = extractStructuredResponse(rawReply);
+    const { spoken, topicRaw, topic } = parseReply(rawReply);
     const deflected = isDeflection(spoken);
 
     const tone = toneChecks(spoken);
