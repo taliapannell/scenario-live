@@ -30,6 +30,7 @@ import { createSonosControl } from "./sonos-control.js";
 import { createScentControl } from "./scent-control.js";
 import { configureSceneHandlers } from "../shared/session-state.js";
 import { configureEnvironmentBridge } from "../shared/environment-bridge.js";
+import { createNovaOrb } from "./orb/novaOrb.js";
 // -----------------------------------------------------------------------------
 // STATE FLAG (kept for the future speech/Claude trigger)
 // -----------------------------------------------------------------------------
@@ -42,7 +43,8 @@ let activation = 0; // smoothed 0..1 version of novaActive
 const WHITE = new THREE.Color(0xffffff);
 
 // Topic palette. setTopic("sustainability") etc. smoothly retints Nova to one
-// of these. The Claude API's topic detection will call setTopic() later.
+// of these. nova-chat.js calls setTopic() with the <topic> tag Claude returns —
+// the four keys here must stay in step with VALID_TOPICS in prompts/.
 const TOPIC_COLORS = {
   default: 0xa100ff, // Accenture purple
   sustainability: 0x00c9a7, // teal
@@ -65,7 +67,7 @@ const NODE_TEAL = new THREE.Color(0x66ffc2);
 // 1. SCENE
 // -----------------------------------------------------------------------------
 const scene = new THREE.Scene();
-scene.background = new THREE.Color(0x070010); // near-black purple
+scene.background = new THREE.Color(0x000000); // pure black: the orb is the only thing on screen
 
 // -----------------------------------------------------------------------------
 // 2. CAMERA — framed for the taller, full bust.
@@ -604,7 +606,7 @@ window.setNovaActive = (v) => {
 // chosen topic's color. The animation loop drives the tween and repaints Nova's
 // body, edges, and accent particles from `displayColor` each frame.
 //
-// The Claude API topic detection will call this later, e.g. setTopic("operations").
+// Called by nova-chat.js on every reply with Claude's <topic> tag, e.g. setTopic("operations").
 // =============================================================================
 const TOPIC_TWEEN_MS = 800;
 let topicTween = null; // { from: Color, to: Color, start: seconds }
@@ -738,7 +740,21 @@ function animate() {
   renderer.render(scene, camera);
 }
 
+// ---- Nova orb (SL-13): the orb is the only thing on screen. The old bust, stars and brain are hidden, not deleted. ----
+nova.visible = false;
+stars.visible = false;
+brain.visible = false;
+const novaOrb = createNovaOrb({
+  THREE,
+  scene,
+  onFail: () => { // video missing: bring the old scene back instead of a blank screen
+    nova.visible = true; stars.visible = true; brain.visible = true;
+    scene.background = new THREE.Color(0x070010);
+  },
+});
+window.novaOrb = novaOrb;
 animate();
+
 
 // =============================================================================
 // 12. CONNECT NOVA'S BRAIN + VOICE
@@ -759,11 +775,15 @@ initNovaChat({
   },
   onSpeaking: (isSpeaking) => {
     novaActive = isSpeaking;
+    novaOrb.setThinking(false); // speech started or ended, so Nova is no longer "thinking"
+    novaOrb.setSpeaking(isSpeaking);
   },
+  onWord: (len) => novaOrb.setWord(len),
 });
 setSceneShiftCallback(notifySceneShiftOccurred);
 
 initHoldToTalk({
+  onListening: (on) => novaOrb.setListening(on),
   onLiveTranscript: (text) => {
     const log = document.querySelector("#nova-log");
     if (!log) return;
@@ -784,9 +804,12 @@ initHoldToTalk({
     log.scrollTop = log.scrollHeight;
   },
   onTranscript: async (text) => {
+    novaOrb.setThinking(true);
     try {
-      await sendToNova(text);
+      const spoken = await sendToNova(text);
+      if (!spoken) novaOrb.setThinking(false); // gated or empty reply: nothing will speak
     } catch (err) {
+      novaOrb.setThinking(false);
       console.error("[hold-to-talk] sendToNova failed:", err);
     }
   },

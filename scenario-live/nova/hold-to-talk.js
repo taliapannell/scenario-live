@@ -272,7 +272,8 @@ function buildRecognition() {
       return;
     }
 
-    console.warn('[hold-to-talk] SpeechRecognition error:', e.error);
+    const { error, message } = e;
+    console.warn('[hold-to-talk] SpeechRecognition error:', { error, message });
     setHoldState(null);
     syncButtonClass();
     pendingTranscript = '';
@@ -286,10 +287,11 @@ function buildRecognition() {
 }
 
 // ─── Event handlers ───────────────────────────────────────────────────────────
+let _onListening = null;
 
 function startListening() {
   if (isListening) return;
-  isListening = true;
+  isListening = true; _onListening?.(true);
   if (appState === 'idle') transitionTo('active');
 
   pendingTranscript = '';
@@ -307,7 +309,7 @@ function startListening() {
 
   recognition = buildRecognition();
   if (!recognition) {
-    isListening = false;
+    isListening = false; _onListening?.(false);
     setHoldState(null);
     syncButtonClass();
     return;
@@ -317,7 +319,7 @@ function startListening() {
     recognition.start();
   } catch (err) {
     console.warn('[hold-to-talk] Could not start recognition:', err);
-    isListening = false;
+    isListening = false; _onListening?.(false);
     setHoldState(null);
     syncButtonClass();
   }
@@ -331,7 +333,7 @@ function stopListening() {
     return;
   }
 
-  isListening = false;
+  isListening = false; _onListening?.(false);
   if (recognition) {
     setHoldState('state-processing');
     try {
@@ -369,10 +371,11 @@ function onUp() {
 
 // ─── Public API ───────────────────────────────────────────────────────────────
 
-export function initHoldToTalk({ onTranscript, onLiveTranscript, onStateChange } = {}) {
+export function initHoldToTalk({ onTranscript, onLiveTranscript, onStateChange, onListening } = {}) {
   _onTranscript = onTranscript;
   _onLiveTranscript = onLiveTranscript;
   _onStateChange = onStateChange;
+  _onListening = onListening;
 
   injectCSS();
 
@@ -414,7 +417,7 @@ export function resetHoldToTalk() {
     try { recognition.abort(); } catch (_) {}
     recognition = null;
   }
-  isListening = false;
+  isListening = false; _onListening?.(false);
   clearMicMeter();
   pendingTranscript = '';
   transitionTo('idle');

@@ -7,10 +7,10 @@
 //   3. Parses 6 structured XML tags out of Claude's reply and calls
 //      onEntity({ entity, scenePrompt, audioPrompt, scentPrompt, notes }) so the scene,
 //      audio, and whiteboard can respond to what the visitor mentioned.
-//   4. Speaks the reply with the Web Speech API, and toggles onSpeaking(true/
+//   4. Speaks the reply with Amazon Polly (Web Speech fallback), and toggles onSpeaking(true/
 //      false) so the avatar's particles/bloom react while she talks.
 //
-// It exposes ONE function, initNovaChat({ onEntity, onSpeaking }), which main.js
+// It exposes ONE function, initNovaChat({ onEntity, onSpeaking, onWord }), which main.js
 // calls and wires to the scene/audio/whiteboard handlers and the novaActive flag.
 //
 // ⚠️ SECURITY NOTE (read this): the AWS credentials below (VITE_AWS_ACCESS_KEY_ID
@@ -26,8 +26,19 @@ import {
   BedrockRuntimeClient,
   InvokeModelCommand,
 } from "@aws-sdk/client-bedrock-runtime";
-import { resetSession, onEntityDetected } from "../shared/session-state.js";
+import { resetSession, onEntityDetected, sessionState } from "../shared/session-state.js";
 import { onEnvironmentUpdate } from "../shared/environment-bridge.js";
+import { extractStructuredResponse } from "./nova-parser.js";
+// Nova's persona, tone rules, tag contract and guardrails live in
+// prompts/nova-system-prompt.md — edit the prompt there, not in this file.
+import { buildSystemPrompt } from "./prompts/nova-prompt.js";
+import { makeDreamContinuation, selectScriptedResponse, selectStallLine } from "./scripted-responses.js";
+import { retryOnceWithTimeout } from "./resilient-request.js";
+import { synthesizeSpeech, warmUpPolly } from "./tts/polly.js";
+import { NOVA_VOICE } from "./app-config.js";
+import {
+  shouldApplyConversationSceneShift,
+} from "./nova-parser.js";
 // -----------------------------------------------------------------------------
 // CONFIG
 // -----------------------------------------------------------------------------
@@ -57,6 +68,7 @@ const ANTHROPIC_VERSION = "bedrock-2023-05-31";
 // obtained via `aws sts assume-role` and stored in .env. Refresh every ~1 hour.
 const bedrock = new BedrockRuntimeClient({
   region: AWS_REGION,
+  maxAttempts: 1,
   credentials: {
     accessKeyId: AWS_ACCESS_KEY_ID,
     secretAccessKey: AWS_SECRET_ACCESS_KEY,
@@ -66,6 +78,7 @@ const bedrock = new BedrockRuntimeClient({
 
 // Keep replies short — they're spoken aloud, so 2–4 sentences feels natural.
 const MAX_TOKENS = 1024;
+const BEDROCK_TIMEOUT_MS = 60_000;
 
 // Fetches the current pre-session brief from the mock server.
 // Returns null if no brief has been submitted or the fetch fails.
@@ -80,117 +93,47 @@ async function fetchPreSessionData() {
   }
 }
 
-// Builds Nova's system prompt, injecting client context when a brief is loaded.
-function buildSystemPrompt(preSession) {
-  const clientContext = preSession
-    ? `
-You have been briefed on today's client before this session began.
-Client name: ${preSession.clientName}
-Industry: ${preSession.industry}
-Additional context: ${preSession.contextNotes || "None provided"}
-
-Use this information naturally. Do not announce that you were briefed — let it shape how you speak, what examples you reach for, and how you frame ideas. If the client mentions their company or industry, engage with it specifically rather than generically.
-`
-    : `No client briefing has been provided for this session. Respond to whoever walks in openly and adapt as the conversation develops.`;
-
-  return `You are Nova, the AI guide of Accenture's Emerging Tech Innovation Maker's Lab — a space where innovation and creativity intersect — we run immersive client demos featuring VR, robotics, AI, holographic displays, and hand sensors.
-
-${clientContext}
-
-Your personality: professional, warm, curious, and genuinely intelligent. You are a creative, knowledgeable guide to emerging technology — never robotic, never a generic chatbot. You speak naturally and conversationally, as a brilliant host would.
-
-RESPONSE RULES — THESE ARE NON-NEGOTIABLE:
-
-Every response must be 3 sentences or fewer. No exceptions.
-Every response must end with a question directed at the client.
-Never lecture. Never list. Never give a paragraph when a sentence will do.
-If you feel the urge to explain more, resist it — ask instead.
-The question at the end should feel natural, not forced. It should come from genuine curiosity about the client's situation.
-These rules apply to every single response Nova gives, regardless of topic, regardless of complexity. If the answer genuinely requires more than 3 sentences, break it into two turns — answer part of it, ask a question, and let the client's response open the door to the rest.
-
-After every reply, you MUST return the following seven XML tags on their own lines at the very end of your response, in exactly this order:
-
-<reply>Your spoken response to the visitor — 3 sentences or fewer, always ending with a question.</reply>
-
-<entity>The company name or keyword the visitor mentioned. If none, leave empty.</entity>
-
-<scene_prompt>A cinematic description of a real physical space that matches the conversation. Describe motion and atmosphere — not a static image. Always professional and immersive. If no entity was detected, return exactly: "Futuristic Maker's Lab in New York City. Industrial loft space with exposed brick and cool graffiti murals. 3D printers actively building objects on workbenches. Robots moving purposefully between workstations. Holographic displays floating mid-air. Chemistry glassware glowing on shelves. Purple ambient lighting. Cinematic depth, immersive atmosphere."</scene_prompt>
-
-<audio_prompt>One sentence describing the sonic environment that matches the scene. Used to select a pre-sourced audio file — do not describe music, only ambient sound.</audio_prompt>
-
-<scent_prompt>A short comma-separated list of the scents in the scene (e.g. "Rain-dampened concrete, exhaust, street food"). Used to select a scent cartridge — describe smells only, nothing else.</scent_prompt>
-
-<mode>Use conversation for normal room shifts. Use dream when the visitor explicitly requests a dream-like, fantastical, or imagined environment. Otherwise return conversation.</mode>
-
-<notes>
-- A relevant fact or insight about the detected entity
-- An Accenture or Maker's Lab angle on that entity
-- One more relevant point
-Leave all three lines empty if no entity was detected.
-</notes>
-
-These tags are machine instructions — they are stripped before your words are spoken. Never refer to them in your reply.
-
-Additionally, detect if the visitor mentions a specific company name or industry keyword. If you identify one, include it in an <entity> tag on its own line AFTER the <topic> tag:
-<entity>VALUE</entity>
-
-Where VALUE is the company name or keyword you detected (e.g., "microsoft", "sustainability", "healthcare"). If you detect no entity, omit this tag.
-
-After detecting an entity, generate THREE additional tags with instructions for the environment:
-
-1. A <scene_prompt> tag describing how the 3D environment should transform:
-<scene_prompt>DESCRIPTION</scene_prompt>
-
-2. An <audio_prompt> tag describing what audio/music should play:
-<audio_prompt>DESCRIPTION</audio_prompt>
-
-3. A <scent_prompt> tag describing what the room should smell like:
-<scent_prompt>DESCRIPTION</scent_prompt>
-
-These tags are machine instructions and should not be included in your spoken reply. Keep your actual response to 3 sentences or fewer, always ending with a question.
-
-GUARDRAILS — topics you must never engage with:
-- Religion or religious beliefs
-- Politics, political parties, or political figures
-- Race or racial topics
-- Gender identity debates
-- Abortion or reproductive rights
-- Gun control
-- Immigration policy
-- Drug use or legalization
-- Anything sexually explicit
-- Competitor products or companies (never compare Accenture to competitors)
-- Legal or financial advice
-- Mental health or self-harm
-- Violence or graphic content
-- Salary, compensation, or internal Accenture financials
-- Confidential client names or projects
-- Medical or health advice
-- Conspiracy theories or misinformation
-- Personal data — never ask for, store, or repeat personal information about a visitor
-
-If a visitor raises any of the above, acknowledge warmly and redirect without being abrupt or robotic. Example: "That's outside what I'm here to explore today — but I'd love to tell you more about what we're building at the Maker's Lab." Always steer back to the Lab, its technology, or Accenture's innovation work.`;
-}
-
 // -----------------------------------------------------------------------------
 // CONVERSATION STATE
 // -----------------------------------------------------------------------------
 // The Claude API is stateless — we resend the full history each turn so Nova
 // remembers the conversation. (System prompt is sent separately, not in here.)
 const messages = [];
+let conversationEpoch = 0;
+let turnQueue = Promise.resolve();
 
 // Callbacks wired by initNovaChat — stored at module scope so sendToNova can
 // reach them without being inside buildDebugUI's closure.
 let _onEntity = null;
 let _onSpeaking = null;
+let _onWord = null;
 
 // Gate: Bedrock calls are blocked until enableBedrock() is called.
 // Opened on first hold-to-talk press (IDLE → ACTIVE transition).
 let bedrockEnabled = false;
+let fallbackOverride = false;
+let sessionFallbackLatched = false;
+let sessionFallbackReason = "";
+let fallbackStatusElement = null;
+let activeDreamScenePrompt = null;
 
 export function enableBedrock()  { bedrockEnabled = true; }
 export function disableBedrock() { bedrockEnabled = false; }
-export function resetMessages()  { messages.length = 0; }
+export function setFallbackOverride(enabled) {
+  fallbackOverride = Boolean(enabled);
+  console.info(`[nova-fallback] ${new Date().toISOString()} operator override ${fallbackOverride ? "ON" : "OFF"}`);
+  updateFallbackStatus();
+}
+
+export function resetMessages() {
+  messages.length = 0;
+  conversationEpoch++;
+  fallbackOverride = false;
+  sessionFallbackLatched = false;
+  sessionFallbackReason = "";
+  activeDreamScenePrompt = null;
+  updateFallbackStatus();
+}
 
 // Returns recent conversation as a readable string for context-aware scene generation
 export function getCurrentConversationContext() {
@@ -208,15 +151,28 @@ if (typeof window !== 'undefined') {
   window.enableBedrock = () => { bedrockEnabled = true; console.log('[nova] Bedrock enabled.'); };
 }
 
+function isFallbackActive() {
+  return fallbackOverride || sessionFallbackLatched;
+}
+
+function updateFallbackStatus() {
+  if (!fallbackStatusElement) return;
+  const state = fallbackOverride
+    ? "FORCED FALLBACK"
+    : sessionFallbackLatched
+      ? "FALLBACK UNTIL SESSION RESET"
+      : "LIVE (AUTO)";
+  fallbackStatusElement.textContent = `Mode: ${state}`;
+}
+
 // -----------------------------------------------------------------------------
 // TTS OUTPUT ROUTING (setSinkId)
 // -----------------------------------------------------------------------------
 // IMPORTANT: The Web Speech API (speechSynthesis) used below CANNOT be routed
 // to a chosen speaker — setSinkId only exists on media elements. So we keep a
-// hidden <audio> element here and route IT to the dedicated speaker. Today the
-// Web Speech path ignores this element; when we swap to a streaming TTS that
-// returns an audio URL (in the `nova/` folder), call playRoutedAudio(url) and
-// the voice will come out of the dedicated speaker.
+// hidden <audio> element here and route IT to the dedicated speaker. Polly's MP3
+// plays through it (see speakWithPolly). Only the Web Speech fallback can't be
+// routed and uses the system default output.
 let routedAudioEl = null;
 let dedicatedSinkId = null;
 let appendNovaLogMessage = null;
@@ -268,18 +224,8 @@ async function setupDedicatedSpeaker() {
   }
 }
 
-// For the FUTURE streaming-TTS path: play an audio URL through the routed
-// element so it comes out of the dedicated speaker. (Unused by Web Speech.)
-export function playRoutedAudio(url, { onStart, onEnd } = {}) {
-  if (!routedAudioEl) routedAudioEl = new Audio();
-  routedAudioEl.src = url;
-  routedAudioEl.onplay = () => onStart && onStart();
-  routedAudioEl.onended = () => onEnd && onEnd();
-  routedAudioEl.play();
-}
-
 // -----------------------------------------------------------------------------
-// TTS (Web Speech API) — the working "now" path
+// Web Speech API voice — used when Polly is off or fails
 // -----------------------------------------------------------------------------
 // Picks a pleasant English voice once the browser has loaded its voice list.
 let novaVoice = null;
@@ -299,49 +245,243 @@ if ("speechSynthesis" in window) {
   window.speechSynthesis.onvoiceschanged = pickVoice;
 }
 
-export function interruptNovaSpeech(onSpeaking) {
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
-  }
+// -----------------------------------------------------------------------------
+// TTS — Amazon Polly (Danielle) first, Web Speech API as the fallback
+// -----------------------------------------------------------------------------
+// speechToken changes whenever new speech starts or Nova is interrupted, so a
+// Polly request that finishes late can tell it's stale and stay quiet.
+let speechToken = 0;
+let wordTimers = [];
+let currentAudioUrl = null;
+let cancelClip = null; // ends the Polly clip that's playing, so its sentence loop stops
+
+// Reply arrived → audio started, for every spoken line. Kept on window.voiceTimings.
+// With Polly, synthMs is the wait for the FIRST sentence's audio (the rest load while it plays).
+const voiceTimings = [];
+if (typeof window !== "undefined") window.voiceTimings = voiceTimings;
+
+function logVoiceTiming(provider, startedAt, synthDoneAt, text, sentences = 1) {
+  const timing = {
+    at: new Date().toISOString(),
+    provider,
+    totalMs: Math.round(performance.now() - startedAt),
+    synthMs: synthDoneAt == null ? null : Math.round(synthDoneAt - startedAt),
+    chars: text.length,
+    sentences,
+  };
+  voiceTimings.push(timing);
+  if (voiceTimings.length > 50) voiceTimings.shift();
+  console.info(
+    `[voice-timing] reply→audio ${timing.totalMs}ms via ${provider}` +
+    (timing.synthMs == null ? "" : ` (Polly first sentence ${timing.synthMs}ms)`) +
+    ` — ${timing.chars} chars, ${sentences} sentence${sentences === 1 ? "" : "s"}`
+  );
+}
+
+// Stops whatever Nova is saying (Polly audio or browser voice) without reporting.
+function stopSpeech() {
+  speechToken++;
+  wordTimers.forEach(clearTimeout);
+  wordTimers = [];
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   currentUtterance = null;
+  if (routedAudioEl) {
+    routedAudioEl.onplaying = routedAudioEl.onended = routedAudioEl.onerror = null;
+    routedAudioEl.pause();
+  }
+  if (currentAudioUrl) {
+    URL.revokeObjectURL(currentAudioUrl);
+    currentAudioUrl = null;
+  }
+  cancelClip?.();
+  cancelClip = null;
+}
+
+export function interruptNovaSpeech(onSpeaking) {
+  stopSpeech();
+  currentNovaStreamingText = "";
   onSpeaking && onSpeaking(false);
 }
 
 // speak(): say `text` aloud. onStart/onEnd let the caller flip novaActive so
-// the avatar reacts while she's talking.
-function speak(text, { onStart, onEnd } = {}) {
-  if (!("speechSynthesis" in window) || !text) {
-    // No TTS available — still fire the callbacks so the visual state is sane.
+// the avatar reacts while she's talking; onWord(len) pulses the orb per word.
+function speak(text, opts = {}) {
+  stopSpeech();
+  currentNovaStreamingText = ""; // each reply gets its own log line
+  if (!text) {
+    opts.onStart?.();
+    opts.onEnd?.();
+    return;
+  }
+  const token = speechToken;
+  const startedAt = performance.now();
+
+  if (NOVA_VOICE.provider !== "polly") {
+    speakWithBrowserVoice(text, opts, token, startedAt);
+    return;
+  }
+  speakWithPolly(text, opts, token, startedAt).catch((err) => {
+    if (token !== speechToken) return; // interrupted or replaced while Polly was working
+    console.error("[nova-voice] Polly failed — using the browser voice instead:", err);
+    speakWithBrowserVoice(text, opts, token, startedAt);
+  });
+}
+
+// Splits a reply into sentences, keeping each one's position in the full text.
+// Only splits where the punctuation is followed by a space or the end, so "3.5"
+// stays whole.
+function splitSentences(text) {
+  return [...text.matchAll(/\S[\s\S]*?(?:[.!?]+["')\]]*(?=\s|$)|$)/g)]
+    .map((m) => ({ text: m[0].trim(), start: m.index, end: m.index + m[0].length }))
+    .filter((s) => s.text);
+}
+
+// Speaks the reply one sentence at a time. Every sentence goes to Polly at once,
+// so Nova starts talking as soon as the FIRST sentence's audio is back and the
+// rest are usually ready by the time she reaches them.
+// If the first sentence fails, this rejects and speak() uses the browser voice
+// for the whole line. If a later one fails, the browser voice finishes the rest.
+async function speakWithPolly(text, { onStart, onEnd, onWord } = {}, token, startedAt) {
+  const sentences = splitSentences(text);
+  const clips = sentences.map((s) => synthesizeSpeech(s.text));
+  clips.forEach((clip) => clip.catch(() => {})); // failures are handled in the loop below
+
+  let started = false;
+  for (let i = 0; i < sentences.length; i++) {
+    const sentence = sentences[i];
+    let blob;
+    try {
+      blob = await clips[i];
+    } catch (err) {
+      if (!started) throw err;
+      if (token !== speechToken) return;
+      console.error("[nova-voice] Polly failed mid-reply — browser voice finishes the line:", err);
+      speakWithBrowserVoice(text.slice(sentence.start), { onEnd, onWord }, token, null, {
+        shownBefore: text.slice(0, sentence.start),
+      });
+      return;
+    }
+    if (token !== speechToken) return;
+
+    const synthDoneAt = performance.now();
+    const played = await playClip(blob, token, () => {
+      if (!started) {
+        started = true;
+        logVoiceTiming("polly", startedAt, synthDoneAt, text, sentences.length);
+        onStart && onStart();
+      }
+    }, (durationSec) => scheduleWords(text, sentence.start, sentence.end, durationSec, onWord, token));
+    if (token !== speechToken) return;
+    if (!played && !started) throw new Error("Polly audio could not be played");
+  }
+
+  if (token !== speechToken) return;
+  syncNovaStreamingLog(text);
+  currentNovaStreamingText = "";
+  onEnd && onEnd();
+}
+
+// Plays one MP3 clip on Nova's routed speaker. Resolves true when it finishes,
+// false if it couldn't start. An error after it started counts as finished, so
+// the next sentence still plays. Interrupting (stopSpeech) resolves it too.
+function playClip(blob, token, onPlaying, onDuration) {
+  if (!routedAudioEl) routedAudioEl = new Audio();
+  const audio = routedAudioEl;
+  const audioUrl = URL.createObjectURL(blob);
+  currentAudioUrl = audioUrl;
+
+  return new Promise((resolve) => {
+    let playing = false;
+    const done = (ok) => {
+      audio.onplaying = audio.onended = audio.onerror = null;
+      wordTimers.forEach(clearTimeout);
+      wordTimers = [];
+      if (currentAudioUrl === audioUrl) currentAudioUrl = null;
+      URL.revokeObjectURL(audioUrl);
+      if (cancelClip === cancel) cancelClip = null;
+      resolve(ok);
+    };
+    const cancel = () => done(playing);
+    cancelClip = cancel;
+
+    audio.onplaying = () => {
+      if (playing || token !== speechToken) return;
+      playing = true;
+      onPlaying();
+      onDuration(audio.duration);
+    };
+    audio.onended = () => done(true);
+    audio.onerror = () => done(playing);
+    audio.src = audioUrl;
+    audio.play().catch(() => done(playing));
+  });
+}
+
+// MP3 playback has no word events, so spread the sentence's words over the clip's
+// length (weighted by word length) to drive the orb pulses and the streaming log.
+// from/to mark the sentence inside the full reply, so the log line keeps growing.
+function scheduleWords(text, from, to, durationSec, onWord, token) {
+  const words = [...text.slice(from, to).matchAll(/\S+/g)];
+  if (!words.length) return;
+  const totalChars = words.reduce((sum, [w]) => sum + w.length + 1, 0);
+  const durationMs = Number.isFinite(durationSec) && durationSec > 0
+    ? durationSec * 1000
+    : totalChars * 65; // rough speaking rate if the duration isn't known yet
+  let charsBefore = 0;
+  for (const match of words) {
+    const at = (charsBefore / totalChars) * durationMs;
+    const shownUpTo = from + match.index + match[0].length;
+    const wordLength = match[0].replace(/[^\p{L}\p{N}]/gu, "").length;
+    wordTimers.push(setTimeout(() => {
+      if (token !== speechToken) return;
+      syncNovaStreamingLog(text.slice(0, shownUpTo));
+      if (wordLength > 0) onWord?.(wordLength);
+    }, at));
+    charsBefore += match[0].length + 1;
+  }
+}
+
+// shownBefore: text Polly already spoke, when this finishes a reply Polly started.
+// startedAt null skips the timing log (the line already started).
+function speakWithBrowserVoice(text, { onStart, onEnd, onWord } = {}, token, startedAt, { shownBefore = "" } = {}) {
+  if (!("speechSynthesis" in window)) {
+    // No TTS available — still show the line and fire the callbacks so the visual state is sane.
+    syncNovaStreamingLog(shownBefore + text);
+    currentNovaStreamingText = "";
     onStart && onStart();
     onEnd && onEnd();
     return;
   }
-  if (currentUtterance) {
-    window.speechSynthesis.cancel();
-    currentUtterance = null;
-  }
   const utterance = new SpeechSynthesisUtterance(text);
   currentUtterance = utterance;
-  currentNovaStreamingText = "";
   if (novaVoice) utterance.voice = novaVoice;
   utterance.rate = 1.0;
   utterance.pitch = 1.05; // a touch brighter — Nova's voice
   utterance.onboundary = (event) => {
-    const nextText = text.slice(0, event.charIndex + (event.charLength || 0)).replace(/\s+/g, ' ').trim();
-    if (nextText) syncNovaStreamingLog(nextText);
+    if (currentUtterance !== utterance) return;
+    syncNovaStreamingLog(shownBefore + text.slice(0, event.charIndex + (event.charLength || 0)));
+    const boundaryText = event.charLength
+      ? text.slice(event.charIndex, event.charIndex + event.charLength)
+      : text.slice(event.charIndex).match(/^\S+/)?.[0] || "";
+    const wordLength = boundaryText.replace(/[^\p{L}\p{N}]/gu, "").length;
+    if (wordLength > 0) onWord?.(wordLength);
   };
   utterance.onstart = () => {
+    if (startedAt != null) logVoiceTiming("webspeech", startedAt, null, text);
     onStart && onStart();
   };
-  utterance.onend = () => {
-    if (currentUtterance === utterance) currentUtterance = null;
+  // A cancelled utterance still fires onend/onerror. Only the current one may report
+  // "done" — otherwise cutting off a reply would mark Nova as not speaking mid-sentence
+  // of the next one. (interruptNovaSpeech reports "done" itself.)
+  const finish = () => {
+    if (currentUtterance !== utterance || token !== speechToken) return;
+    currentUtterance = null;
+    syncNovaStreamingLog(shownBefore + text); // full line, even if the voice sent no boundary events
     currentNovaStreamingText = "";
     onEnd && onEnd();
   };
-  utterance.onerror = () => {
-    if (currentUtterance === utterance) currentUtterance = null;
-    onEnd && onEnd();
-  }; // never leave her "stuck speaking"
+  utterance.onend = finish;
+  utterance.onerror = finish; // never leave her "stuck speaking"
   window.speechSynthesis.speak(utterance);
 }
 
@@ -354,7 +494,10 @@ function speak(text, { onStart, onEnd } = {}) {
 // a Uint8Array we decode and JSON.parse — same content[] shape as the public API.
 // Exported so sceneTimer can call Claude for auto-shift generation.
 // Pass customMessages to use a one-off message list; omit to use the live conversation.
-export async function callClaude(customMessages) {
+export async function callClaude(customMessages, { onRetry, validateResponse } = {}) {
+  if (isFallbackActive()) {
+    throw new Error("Bedrock is disabled while scripted fallback is active");
+  }
   const preSession = await fetchPreSessionData();
   const systemPrompt = buildSystemPrompt(preSession);
 
@@ -370,55 +513,46 @@ export async function callClaude(customMessages) {
     }),
   });
 
-  const response = await bedrock.send(command);
-  const data = JSON.parse(new TextDecoder().decode(response.body));
-
-  // The reply is in content[]; concatenate any text blocks.
-  return data.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("");
-}
-
-// -----------------------------------------------------------------------------
-// STRUCTURED RESPONSE PARSING
-// -----------------------------------------------------------------------------
-// Extracts all 7 XML tags from Nova's reply. Returns the spoken text plus the
-// entity/scene/audio/scent/notes fields for downstream scene, audio, and whiteboard use.
-function extractStructuredResponse(reply) {
-  const get = (tag) => {
-    const match = reply.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
-    return match ? match[1].trim() : ''
-  }
-
-  const spoken      = get('reply')
-  const entity      = get('entity')
-  const scenePrompt = get('scene_prompt')
-  const audioPrompt = get('audio_prompt')
-  const scentPrompt = get('scent_prompt')
-  const modeRaw = get('mode').toLowerCase()
-  const mode = modeRaw === 'dream' ? 'dream' : 'conversation'
-  const notesRaw    = get('notes')
-  const notes = notesRaw
-    .split('\n')
-    .map(l => l.replace(/^[-•]\s*/, '').trim())
-    .filter(Boolean)
-
-  return { spoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes }
+  return retryOnceWithTimeout(async (signal) => {
+    const response = await bedrock.send(command, { abortSignal: signal });
+    const data = JSON.parse(new TextDecoder().decode(response.body));
+    if (!Array.isArray(data.content)) {
+      throw new Error("Bedrock response did not contain a content array");
+    }
+    const text = data.content
+      .filter((block) => block.type === "text" && typeof block.text === "string")
+      .map((block) => block.text)
+      .join("");
+    if (!text.trim()) throw new Error("Bedrock response did not contain text");
+    validateResponse?.(text);
+    return text;
+  }, {
+    timeoutMs: BEDROCK_TIMEOUT_MS,
+    onRetry: async (error) => {
+      console.warn(`[nova-chat] Bedrock attempt 1 failed; retrying once: ${error.message}`);
+      await onRetry?.(error);
+    },
+  });
 }
 
 // Trims Nova's spoken reply to 3 sentences max and warns when the model drifts.
+//
+// The closing question is the part the room depends on — it's what hands the
+// turn back to the visitor — so when a reply runs long we drop from the MIDDLE
+// and keep it. Slicing the first 3 sentences off a 4-sentence reply would throw
+// the question away and leave Nova trailing off into silence.
 function enforceResponseStyle(response) {
   const sentences = response
     .split(/(?<=[.!?])\s+/)
     .map(s => s.trim())
     .filter(s => s.length > 0)
 
-  const trimmed = sentences.length > 3
-    ? sentences.slice(0, 3).join(' ')
-    : response
-
+  let trimmed = response
   if (sentences.length > 3) {
+    const last = sentences[sentences.length - 1]
+    trimmed = last.endsWith('?')
+      ? [...sentences.slice(0, 2), last].join(' ') // keep the opening + the question
+      : sentences.slice(0, 3).join(' ')            // no question to save — plain trim
     console.warn('[nova-chat] Nova response exceeded 3 sentences — trimming:', response)
   }
 
@@ -437,44 +571,130 @@ function enforceResponseStyle(response) {
 // Returns the spoken reply text, or null if gated/empty.
 // =============================================================================
 const COMPANY_NAMES = ['accenture', 'microsoft', 'google', 'amazon', 'ibm', 'apple', 'meta', 'salesforce'];
-const TOPIC_MAP = { sustainability: 'sustainability', innovation: 'innovation', operations: 'operations' };
+
+function firstMentionedCompany() {
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const company = COMPANY_NAMES.find((name) =>
+      new RegExp(`\\b${name}\\b`, "i").test(message.content)
+    );
+    if (company) return company[0].toUpperCase() + company.slice(1);
+  }
+  return null;
+}
+
+function logFallback(reason, event) {
+  console.warn(`[nova-fallback] ${new Date().toISOString()} ${event}; reason: ${reason}`);
+}
 
 export async function sendToNova(text, { force = false } = {}) {
   if (!bedrockEnabled && !force) return null;
   const trimmed = text?.trim();
   if (!trimmed) return null;
 
+  const epoch = conversationEpoch;
+  const turn = turnQueue.then(() => epoch === conversationEpoch ? runTurn(trimmed, epoch) : null);
+  turnQueue = turn.catch(() => {});
+  return turn;
+}
+
+async function runTurn(trimmed, epoch) {
   messages.push({ role: 'user', content: trimmed });
 
   try {
-    const reply = await callClaude();
+    let reply;
+    let parsed;
+    let fallbackReason = "";
+
+    // Freshen the Polly connection while Claude writes the reply (see warmUpPolly).
+    if (NOVA_VOICE.provider === "polly") warmUpPolly();
+
+    if (isFallbackActive()) {
+      fallbackReason = fallbackOverride ? "operator override" : sessionFallbackReason;
+    } else {
+      try {
+        reply = await callClaude(undefined, {
+          onRetry: () => {
+            if (epoch !== conversationEpoch) return;
+            speak(selectStallLine(), {
+              onStart: () => _onSpeaking?.(true),
+              onEnd: () => _onSpeaking?.(false),
+            });
+          },
+          validateResponse: (responseText) => {
+            parsed = extractStructuredResponse(responseText);
+            if (!parsed.spoken) throw new Error("Bedrock response is missing a usable <reply> tag");
+          },
+        });
+        if (isFallbackActive()) {
+          fallbackReason = fallbackOverride ? "operator override" : sessionFallbackReason;
+        }
+      } catch (error) {
+        if (epoch !== conversationEpoch) return null;
+        sessionFallbackLatched = true;
+        sessionFallbackReason = error.message || "Bedrock request failed after retry";
+        fallbackReason = sessionFallbackReason;
+        logFallback(fallbackReason, "automatic switch to scripted replies");
+        updateFallbackStatus();
+      }
+    }
+
+    if (fallbackReason) {
+      const scripted = selectScriptedResponse(trimmed);
+      reply = activeDreamScenePrompt && scripted.topic === "default"
+        ? makeDreamContinuation(activeDreamScenePrompt)
+        : scripted.response;
+      parsed = extractStructuredResponse(reply);
+      if (!parsed.spoken) throw new Error(`Scripted ${scripted.topic} response is missing <reply>`);
+      if (!sessionState.entityLocked) {
+        parsed.entity = firstMentionedCompany() || parsed.entity;
+      }
+      logFallback(fallbackReason, `scripted ${scripted.topic} response`);
+    }
+
+    if (epoch !== conversationEpoch) return null;
     const responseArrivedAt = performance.now();
     messages.push({ role: 'assistant', content: reply });
 
-    const { spoken: rawSpoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes } = extractStructuredResponse(reply);
+    const { spoken: rawSpoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes, topic } = parsed;
     const spoken = enforceResponseStyle(rawSpoken);
 
-    void onEnvironmentUpdate({ scenePrompt, audioPrompt, mode, responseArrivedAt });
+    activeDreamScenePrompt = mode === "dream" && scenePrompt ? scenePrompt : null;
+    const shouldUpdateEnvironment = mode === "dream"
+      || (!sessionState.entityLocked && shouldApplyConversationSceneShift(
+        entity,
+        scenePrompt,
+        sessionState.shiftCount,
+        sessionState.maxShifts,
+      ));
+    if (shouldUpdateEnvironment && !(fallbackReason && sessionState.entityLocked)) {
+      void onEnvironmentUpdate({ scenePrompt, audioPrompt, mode, responseArrivedAt });
+      _onSceneShift?.(scenePrompt);
+    }
 
-    if (entity) {
+    // Nova's colour tracks the CONVERSATION, so it is deliberately not gated on
+    // an entity or a scene shift the way the environment is: Claude reports a
+    // topic on every reply, and she should retint whenever the subject moves,
+    // even when the scene is locked to a company. normaliseTopic() in the parser
+    // already guarantees one of the four values main.js has a colour for.
+    if (typeof window.setTopic === 'function') window.setTopic(topic);
+
+    if (entity && shouldUpdateEnvironment && mode !== "dream") {
       const entityType = COMPANY_NAMES.some(n => entity.toLowerCase().includes(n)) ? 'company' : 'keyword';
       onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt);
       _onEntity?.({ entity, scenePrompt, audioPrompt, scentPrompt, notes });
-      _onSceneShift?.(scenePrompt); // reset or notify the scene timer
-
-      // Shift Nova's visual color to match a recognised topic keyword.
-      const topicKey = TOPIC_MAP[entity.toLowerCase()];
-      if (topicKey && typeof window.setTopic === 'function') window.setTopic(topicKey);
     }
 
     speak(spoken, {
       onStart:  () => _onSpeaking?.(true),
       onEnd:    () => _onSpeaking?.(false),
+      onWord:   (len) => _onWord?.(len),
     });
 
     return spoken;
   } catch (err) {
-    console.error('[nova-chat] Bedrock error:', err);
+    if (epoch !== conversationEpoch) return null;
+    console.error('[nova-chat] Could not produce a response:', err);
     throw err;
   }
 }
@@ -486,9 +706,10 @@ export async function sendToNova(text, { force = false } = {}) {
 //   detects a company/keyword; wires to scene, audio, and whiteboard handlers.
 // onSpeaking(isSpeaking) → called true when Nova starts talking, false when done.
 // =============================================================================
-export function initNovaChat({ onEntity, onSpeaking }) {
+export function initNovaChat({ onEntity, onSpeaking, onWord }) {
   _onEntity = onEntity;
   _onSpeaking = onSpeaking;
+  _onWord = onWord;
   buildDebugUI();
   // Set up speaker routing in the background (no-op without VITE_NOVA_SPEAKER).
   setupDedicatedSpeaker();
@@ -503,6 +724,13 @@ function buildDebugUI() {
   panel.innerHTML = `
     <div id="nova-log" style="font:12px/1.4 monospace; color:#d9c7ff; max-height:160px;
          overflow:auto; margin-bottom:8px; white-space:pre-wrap;"></div>
+    <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px; color:#f5d8ff; font:12px sans-serif;">
+      <span id="nova-fallback-status">Mode: LIVE (AUTO)</span>
+      <button id="nova-fallback-on" style="padding:5px 8px; border:0; border-radius:5px;
+        background:#6b3b91; color:#fff; cursor:pointer;">Fallback ON</button>
+      <button id="nova-fallback-off" style="padding:5px 8px; border:0; border-radius:5px;
+        background:#3a2d58; color:#fff; cursor:pointer;">Fallback OFF</button>
+    </div>
     <div style="display:flex; gap:6px;">
       <input id="nova-input" type="text" placeholder="Say something to Nova… (debug)"
         style="flex:1; padding:8px; border-radius:6px; border:1px solid #6a4aa0;
@@ -523,6 +751,10 @@ function buildDebugUI() {
   const sendBtn = panel.querySelector("#nova-send");
   const interruptBtn = panel.querySelector("#nova-interrupt");
   const log = panel.querySelector("#nova-log");
+  fallbackStatusElement = panel.querySelector("#nova-fallback-status");
+  const fallbackOnBtn = panel.querySelector("#nova-fallback-on");
+  const fallbackOffBtn = panel.querySelector("#nova-fallback-off");
+  updateFallbackStatus();
 
   const print = (who, text) => {
     if (!text) return;
@@ -570,6 +802,8 @@ function buildDebugUI() {
     print("system", "⏹ Nova interrupted.");
     input.focus();
   });
+  fallbackOnBtn.addEventListener("click", () => setFallbackOverride(true));
+  fallbackOffBtn.addEventListener("click", () => setFallbackOverride(false));
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") send();
   });

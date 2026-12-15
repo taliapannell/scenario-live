@@ -3,10 +3,13 @@
     "dev": "vite",
     "build": "vite build",
     "mock": "node mock-server.js",
-    "scent-bridge": "node scent-bridge.js"
+    "scent-bridge": "node scent-bridge.js",
+    "health-check": "node health-check.mjs",
+    "test:fallback": "node fallback-test.mjs && node nova-parser-test.mjs"
   },
   "dependencies": {
     "@aws-sdk/client-bedrock-runtime": "^3.1077.0",
+    "@aws-sdk/client-polly": "^3.1190.0",
     "@aws-sdk/client-sts": "^3.1085.0",
     "three": "^0.184.0"
   },
@@ -16,6 +19,7 @@
     "vite": "^6.4.2"
   },
   "allowScripts": {
-    "esbuild@0.25.12": true
+    "esbuild@0.25.12": true,
+    "@aws-sdk/client-polly@3.1190.0": true
   }
 }
