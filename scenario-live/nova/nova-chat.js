@@ -7,7 +7,7 @@
 //   3. Parses 6 structured XML tags out of Claude's reply and calls
 //      onEntity({ entity, scenePrompt, audioPrompt, scentPrompt, notes }) so the scene,
 //      audio, and whiteboard can respond to what the visitor mentioned.
-//   4. Speaks the reply with the Web Speech API, and toggles onSpeaking(true/
+//   4. Speaks the reply with Amazon Polly (Web Speech fallback), and toggles onSpeaking(true/
 //      false) so the avatar's particles/bloom react while she talks.
 //
 // It exposes ONE function, initNovaChat({ onEntity, onSpeaking, onWord }), which main.js
@@ -34,6 +34,8 @@ import { extractStructuredResponse } from "./nova-parser.js";
 import { buildSystemPrompt } from "./prompts/nova-prompt.js";
 import { makeDreamContinuation, selectScriptedResponse, selectStallLine } from "./scripted-responses.js";
 import { retryOnceWithTimeout } from "./resilient-request.js";
+import { synthesizeSpeech, warmUpPolly } from "./tts/polly.js";
+import { NOVA_VOICE } from "./app-config.js";
 import {
   shouldApplyConversationSceneShift,
 } from "./nova-parser.js";
@@ -168,10 +170,9 @@ function updateFallbackStatus() {
 // -----------------------------------------------------------------------------
 // IMPORTANT: The Web Speech API (speechSynthesis) used below CANNOT be routed
 // to a chosen speaker — setSinkId only exists on media elements. So we keep a
-// hidden <audio> element here and route IT to the dedicated speaker. Today the
-// Web Speech path ignores this element; when we swap to a streaming TTS that
-// returns an audio URL (in the `nova/` folder), call playRoutedAudio(url) and
-// the voice will come out of the dedicated speaker.
+// hidden <audio> element here and route IT to the dedicated speaker. Polly's MP3
+// plays through it (see speakWithPolly). Only the Web Speech fallback can't be
+// routed and uses the system default output.
 let routedAudioEl = null;
 let dedicatedSinkId = null;
 let appendNovaLogMessage = null;
@@ -223,18 +224,8 @@ async function setupDedicatedSpeaker() {
   }
 }
 
-// For the FUTURE streaming-TTS path: play an audio URL through the routed
-// element so it comes out of the dedicated speaker. (Unused by Web Speech.)
-export function playRoutedAudio(url, { onStart, onEnd } = {}) {
-  if (!routedAudioEl) routedAudioEl = new Audio();
-  routedAudioEl.src = url;
-  routedAudioEl.onplay = () => onStart && onStart();
-  routedAudioEl.onended = () => onEnd && onEnd();
-  routedAudioEl.play();
-}
-
 // -----------------------------------------------------------------------------
-// TTS (Web Speech API) — the working "now" path
+// Web Speech API voice — used when Polly is off or fails
 // -----------------------------------------------------------------------------
 // Picks a pleasant English voice once the browser has loaded its voice list.
 let novaVoice = null;
@@ -254,36 +245,221 @@ if ("speechSynthesis" in window) {
   window.speechSynthesis.onvoiceschanged = pickVoice;
 }
 
-export function interruptNovaSpeech(onSpeaking) {
-  if ("speechSynthesis" in window) {
-    window.speechSynthesis.cancel();
-  }
+// -----------------------------------------------------------------------------
+// TTS — Amazon Polly (Danielle) first, Web Speech API as the fallback
+// -----------------------------------------------------------------------------
+// speechToken changes whenever new speech starts or Nova is interrupted, so a
+// Polly request that finishes late can tell it's stale and stay quiet.
+let speechToken = 0;
+let wordTimers = [];
+let currentAudioUrl = null;
+let cancelClip = null; // ends the Polly clip that's playing, so its sentence loop stops
+
+// Reply arrived → audio started, for every spoken line. Kept on window.voiceTimings.
+// With Polly, synthMs is the wait for the FIRST sentence's audio (the rest load while it plays).
+const voiceTimings = [];
+if (typeof window !== "undefined") window.voiceTimings = voiceTimings;
+
+function logVoiceTiming(provider, startedAt, synthDoneAt, text, sentences = 1) {
+  const timing = {
+    at: new Date().toISOString(),
+    provider,
+    totalMs: Math.round(performance.now() - startedAt),
+    synthMs: synthDoneAt == null ? null : Math.round(synthDoneAt - startedAt),
+    chars: text.length,
+    sentences,
+  };
+  voiceTimings.push(timing);
+  if (voiceTimings.length > 50) voiceTimings.shift();
+  console.info(
+    `[voice-timing] reply→audio ${timing.totalMs}ms via ${provider}` +
+    (timing.synthMs == null ? "" : ` (Polly first sentence ${timing.synthMs}ms)`) +
+    ` — ${timing.chars} chars, ${sentences} sentence${sentences === 1 ? "" : "s"}`
+  );
+}
+
+// Stops whatever Nova is saying (Polly audio or browser voice) without reporting.
+function stopSpeech() {
+  speechToken++;
+  wordTimers.forEach(clearTimeout);
+  wordTimers = [];
+  if ("speechSynthesis" in window) window.speechSynthesis.cancel();
   currentUtterance = null;
+  if (routedAudioEl) {
+    routedAudioEl.onplaying = routedAudioEl.onended = routedAudioEl.onerror = null;
+    routedAudioEl.pause();
+  }
+  if (currentAudioUrl) {
+    URL.revokeObjectURL(currentAudioUrl);
+    currentAudioUrl = null;
+  }
+  cancelClip?.();
+  cancelClip = null;
+}
+
+export function interruptNovaSpeech(onSpeaking) {
+  stopSpeech();
+  currentNovaStreamingText = "";
   onSpeaking && onSpeaking(false);
 }
 
 // speak(): say `text` aloud. onStart/onEnd let the caller flip novaActive so
-// the avatar reacts while she's talking.
-function speak(text, { onStart, onEnd, onWord } = {}) {
-  if (!("speechSynthesis" in window) || !text) {
-    // No TTS available — still fire the callbacks so the visual state is sane.
+// the avatar reacts while she's talking; onWord(len) pulses the orb per word.
+function speak(text, opts = {}) {
+  stopSpeech();
+  currentNovaStreamingText = ""; // each reply gets its own log line
+  if (!text) {
+    opts.onStart?.();
+    opts.onEnd?.();
+    return;
+  }
+  const token = speechToken;
+  const startedAt = performance.now();
+
+  if (NOVA_VOICE.provider !== "polly") {
+    speakWithBrowserVoice(text, opts, token, startedAt);
+    return;
+  }
+  speakWithPolly(text, opts, token, startedAt).catch((err) => {
+    if (token !== speechToken) return; // interrupted or replaced while Polly was working
+    console.error("[nova-voice] Polly failed — using the browser voice instead:", err);
+    speakWithBrowserVoice(text, opts, token, startedAt);
+  });
+}
+
+// Splits a reply into sentences, keeping each one's position in the full text.
+// Only splits where the punctuation is followed by a space or the end, so "3.5"
+// stays whole.
+function splitSentences(text) {
+  return [...text.matchAll(/\S[\s\S]*?(?:[.!?]+["')\]]*(?=\s|$)|$)/g)]
+    .map((m) => ({ text: m[0].trim(), start: m.index, end: m.index + m[0].length }))
+    .filter((s) => s.text);
+}
+
+// Speaks the reply one sentence at a time. Every sentence goes to Polly at once,
+// so Nova starts talking as soon as the FIRST sentence's audio is back and the
+// rest are usually ready by the time she reaches them.
+// If the first sentence fails, this rejects and speak() uses the browser voice
+// for the whole line. If a later one fails, the browser voice finishes the rest.
+async function speakWithPolly(text, { onStart, onEnd, onWord } = {}, token, startedAt) {
+  const sentences = splitSentences(text);
+  const clips = sentences.map((s) => synthesizeSpeech(s.text));
+  clips.forEach((clip) => clip.catch(() => {})); // failures are handled in the loop below
+
+  let started = false;
+  for (let i = 0; i < sentences.length; i++) {
+    const sentence = sentences[i];
+    let blob;
+    try {
+      blob = await clips[i];
+    } catch (err) {
+      if (!started) throw err;
+      if (token !== speechToken) return;
+      console.error("[nova-voice] Polly failed mid-reply — browser voice finishes the line:", err);
+      speakWithBrowserVoice(text.slice(sentence.start), { onEnd, onWord }, token, null, {
+        shownBefore: text.slice(0, sentence.start),
+      });
+      return;
+    }
+    if (token !== speechToken) return;
+
+    const synthDoneAt = performance.now();
+    const played = await playClip(blob, token, () => {
+      if (!started) {
+        started = true;
+        logVoiceTiming("polly", startedAt, synthDoneAt, text, sentences.length);
+        onStart && onStart();
+      }
+    }, (durationSec) => scheduleWords(text, sentence.start, sentence.end, durationSec, onWord, token));
+    if (token !== speechToken) return;
+    if (!played && !started) throw new Error("Polly audio could not be played");
+  }
+
+  if (token !== speechToken) return;
+  syncNovaStreamingLog(text);
+  currentNovaStreamingText = "";
+  onEnd && onEnd();
+}
+
+// Plays one MP3 clip on Nova's routed speaker. Resolves true when it finishes,
+// false if it couldn't start. An error after it started counts as finished, so
+// the next sentence still plays. Interrupting (stopSpeech) resolves it too.
+function playClip(blob, token, onPlaying, onDuration) {
+  if (!routedAudioEl) routedAudioEl = new Audio();
+  const audio = routedAudioEl;
+  const audioUrl = URL.createObjectURL(blob);
+  currentAudioUrl = audioUrl;
+
+  return new Promise((resolve) => {
+    let playing = false;
+    const done = (ok) => {
+      audio.onplaying = audio.onended = audio.onerror = null;
+      wordTimers.forEach(clearTimeout);
+      wordTimers = [];
+      if (currentAudioUrl === audioUrl) currentAudioUrl = null;
+      URL.revokeObjectURL(audioUrl);
+      if (cancelClip === cancel) cancelClip = null;
+      resolve(ok);
+    };
+    const cancel = () => done(playing);
+    cancelClip = cancel;
+
+    audio.onplaying = () => {
+      if (playing || token !== speechToken) return;
+      playing = true;
+      onPlaying();
+      onDuration(audio.duration);
+    };
+    audio.onended = () => done(true);
+    audio.onerror = () => done(playing);
+    audio.src = audioUrl;
+    audio.play().catch(() => done(playing));
+  });
+}
+
+// MP3 playback has no word events, so spread the sentence's words over the clip's
+// length (weighted by word length) to drive the orb pulses and the streaming log.
+// from/to mark the sentence inside the full reply, so the log line keeps growing.
+function scheduleWords(text, from, to, durationSec, onWord, token) {
+  const words = [...text.slice(from, to).matchAll(/\S+/g)];
+  if (!words.length) return;
+  const totalChars = words.reduce((sum, [w]) => sum + w.length + 1, 0);
+  const durationMs = Number.isFinite(durationSec) && durationSec > 0
+    ? durationSec * 1000
+    : totalChars * 65; // rough speaking rate if the duration isn't known yet
+  let charsBefore = 0;
+  for (const match of words) {
+    const at = (charsBefore / totalChars) * durationMs;
+    const shownUpTo = from + match.index + match[0].length;
+    const wordLength = match[0].replace(/[^\p{L}\p{N}]/gu, "").length;
+    wordTimers.push(setTimeout(() => {
+      if (token !== speechToken) return;
+      syncNovaStreamingLog(text.slice(0, shownUpTo));
+      if (wordLength > 0) onWord?.(wordLength);
+    }, at));
+    charsBefore += match[0].length + 1;
+  }
+}
+
+// shownBefore: text Polly already spoke, when this finishes a reply Polly started.
+// startedAt null skips the timing log (the line already started).
+function speakWithBrowserVoice(text, { onStart, onEnd, onWord } = {}, token, startedAt, { shownBefore = "" } = {}) {
+  if (!("speechSynthesis" in window)) {
+    // No TTS available — still show the line and fire the callbacks so the visual state is sane.
+    syncNovaStreamingLog(shownBefore + text);
+    currentNovaStreamingText = "";
     onStart && onStart();
     onEnd && onEnd();
     return;
   }
-  if (currentUtterance) {
-    window.speechSynthesis.cancel();
-    currentUtterance = null;
-  }
   const utterance = new SpeechSynthesisUtterance(text);
   currentUtterance = utterance;
-  currentNovaStreamingText = "";
   if (novaVoice) utterance.voice = novaVoice;
   utterance.rate = 1.0;
   utterance.pitch = 1.05; // a touch brighter — Nova's voice
   utterance.onboundary = (event) => {
-    const nextText = text.slice(0, event.charIndex + (event.charLength || 0)).replace(/\s+/g, ' ').trim();
-    if (nextText) syncNovaStreamingLog(nextText);
+    if (currentUtterance !== utterance) return;
+    syncNovaStreamingLog(shownBefore + text.slice(0, event.charIndex + (event.charLength || 0)));
     const boundaryText = event.charLength
       ? text.slice(event.charIndex, event.charIndex + event.charLength)
       : text.slice(event.charIndex).match(/^\S+/)?.[0] || "";
@@ -291,17 +467,21 @@ function speak(text, { onStart, onEnd, onWord } = {}) {
     if (wordLength > 0) onWord?.(wordLength);
   };
   utterance.onstart = () => {
+    if (startedAt != null) logVoiceTiming("webspeech", startedAt, null, text);
     onStart && onStart();
   };
-  utterance.onend = () => {
-    if (currentUtterance === utterance) currentUtterance = null;
+  // A cancelled utterance still fires onend/onerror. Only the current one may report
+  // "done" — otherwise cutting off a reply would mark Nova as not speaking mid-sentence
+  // of the next one. (interruptNovaSpeech reports "done" itself.)
+  const finish = () => {
+    if (currentUtterance !== utterance || token !== speechToken) return;
+    currentUtterance = null;
+    syncNovaStreamingLog(shownBefore + text); // full line, even if the voice sent no boundary events
     currentNovaStreamingText = "";
     onEnd && onEnd();
   };
-  utterance.onerror = () => {
-    if (currentUtterance === utterance) currentUtterance = null;
-    onEnd && onEnd();
-  }; // never leave her "stuck speaking"
+  utterance.onend = finish;
+  utterance.onerror = finish; // never leave her "stuck speaking"
   window.speechSynthesis.speak(utterance);
 }
 
@@ -425,6 +605,9 @@ async function runTurn(trimmed, epoch) {
     let reply;
     let parsed;
     let fallbackReason = "";
+
+    // Freshen the Polly connection while Claude writes the reply (see warmUpPolly).
+    if (NOVA_VOICE.provider === "polly") warmUpPolly();
 
     if (isFallbackActive()) {
       fallbackReason = fallbackOverride ? "operator override" : sessionFallbackReason;
