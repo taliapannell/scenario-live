@@ -4,7 +4,8 @@
 // This module is the "brain + voice" wiring for Nova. It:
 //   1. Builds a small DEBUG text input (NOT the final client UI — a dev tool).
 //   2. Sends the typed message to Claude on Amazon Bedrock (InvokeModel).
-//   3. Parses 6 structured XML tags out of Claude's reply and calls
+//   3. Parses 8 structured XML tags out of Claude's reply, retints Nova to the
+//      reported <topic>, and calls
 //      onEntity({ entity, scenePrompt, audioPrompt, scentPrompt, notes }) so the scene,
 //      audio, and whiteboard can respond to what the visitor mentioned.
 //   4. Speaks the reply with the Web Speech API, and toggles onSpeaking(true/
@@ -28,6 +29,10 @@ import {
 } from "@aws-sdk/client-bedrock-runtime";
 import { resetSession, onEntityDetected } from "../shared/session-state.js";
 import { onEnvironmentUpdate } from "../shared/environment-bridge.js";
+// Nova's persona, tone rules, tag contract and guardrails live in
+// prompts/nova-system-prompt.md — edit the prompt there, not in this file.
+import { buildSystemPrompt } from "./prompts/nova-prompt.js";
+import { normaliseTopic } from "./prompts/build-system-prompt.js";
 // -----------------------------------------------------------------------------
 // CONFIG
 // -----------------------------------------------------------------------------
@@ -64,7 +69,8 @@ const bedrock = new BedrockRuntimeClient({
   },
 });
 
-// Keep replies short — they're spoken aloud, so 2–4 sentences feels natural.
+// Keep replies short — they're spoken aloud, so 3 sentences or fewer (enforced
+// by the prompt and trimmed by enforceResponseStyle below).
 const MAX_TOKENS = 1024;
 
 // Fetches the current pre-session brief from the mock server.
@@ -78,98 +84,6 @@ async function fetchPreSessionData() {
   } catch {
     return null;
   }
-}
-
-// Builds Nova's system prompt, injecting client context when a brief is loaded.
-function buildSystemPrompt(preSession) {
-  const clientContext = preSession
-    ? `
-You have been briefed on today's client before this session began.
-Client name: ${preSession.clientName}
-Industry: ${preSession.industry}
-Additional context: ${preSession.contextNotes || "None provided"}
-
-Use this information naturally. Do not announce that you were briefed — let it shape how you speak, what examples you reach for, and how you frame ideas. If the client mentions their company or industry, engage with it specifically rather than generically.
-`
-    : `No client briefing has been provided for this session. Respond to whoever walks in openly and adapt as the conversation develops.`;
-
-  return `You are Nova, the AI guide of Accenture's Emerging Tech Innovation Maker's Lab — a space where innovation and creativity intersect — we run immersive client demos featuring VR, robotics, AI, holographic displays, and hand sensors.
-
-${clientContext}
-
-Your personality: professional, warm, curious, and genuinely intelligent. You are a creative, knowledgeable guide to emerging technology — never robotic, never a generic chatbot. You speak naturally and conversationally, as a brilliant host would.
-
-RESPONSE RULES — THESE ARE NON-NEGOTIABLE:
-
-Every response must be 3 sentences or fewer. No exceptions.
-Every response must end with a question directed at the client.
-Never lecture. Never list. Never give a paragraph when a sentence will do.
-If you feel the urge to explain more, resist it — ask instead.
-The question at the end should feel natural, not forced. It should come from genuine curiosity about the client's situation.
-These rules apply to every single response Nova gives, regardless of topic, regardless of complexity. If the answer genuinely requires more than 3 sentences, break it into two turns — answer part of it, ask a question, and let the client's response open the door to the rest.
-
-After every reply, you MUST return the following seven XML tags on their own lines at the very end of your response, in exactly this order:
-
-<reply>Your spoken response to the visitor — 3 sentences or fewer, always ending with a question.</reply>
-
-<entity>The company name or keyword the visitor mentioned. If none, leave empty.</entity>
-
-<scene_prompt>A cinematic description of a real physical space that matches the conversation. Describe motion and atmosphere — not a static image. Always professional and immersive. If no entity was detected, return exactly: "Futuristic Maker's Lab in New York City. Industrial loft space with exposed brick and cool graffiti murals. 3D printers actively building objects on workbenches. Robots moving purposefully between workstations. Holographic displays floating mid-air. Chemistry glassware glowing on shelves. Purple ambient lighting. Cinematic depth, immersive atmosphere."</scene_prompt>
-
-<audio_prompt>One sentence describing the sonic environment that matches the scene. Used to select a pre-sourced audio file — do not describe music, only ambient sound.</audio_prompt>
-
-<scent_prompt>A short comma-separated list of the scents in the scene (e.g. "Rain-dampened concrete, exhaust, street food"). Used to select a scent cartridge — describe smells only, nothing else.</scent_prompt>
-
-<mode>Use conversation for normal room shifts. Use dream when the visitor explicitly requests a dream-like, fantastical, or imagined environment. Otherwise return conversation.</mode>
-
-<notes>
-- A relevant fact or insight about the detected entity
-- An Accenture or Maker's Lab angle on that entity
-- One more relevant point
-Leave all three lines empty if no entity was detected.
-</notes>
-
-These tags are machine instructions — they are stripped before your words are spoken. Never refer to them in your reply.
-
-Additionally, detect if the visitor mentions a specific company name or industry keyword. If you identify one, include it in an <entity> tag on its own line AFTER the <topic> tag:
-<entity>VALUE</entity>
-
-Where VALUE is the company name or keyword you detected (e.g., "microsoft", "sustainability", "healthcare"). If you detect no entity, omit this tag.
-
-After detecting an entity, generate THREE additional tags with instructions for the environment:
-
-1. A <scene_prompt> tag describing how the 3D environment should transform:
-<scene_prompt>DESCRIPTION</scene_prompt>
-
-2. An <audio_prompt> tag describing what audio/music should play:
-<audio_prompt>DESCRIPTION</audio_prompt>
-
-3. A <scent_prompt> tag describing what the room should smell like:
-<scent_prompt>DESCRIPTION</scent_prompt>
-
-These tags are machine instructions and should not be included in your spoken reply. Keep your actual response to 3 sentences or fewer, always ending with a question.
-
-GUARDRAILS — topics you must never engage with:
-- Religion or religious beliefs
-- Politics, political parties, or political figures
-- Race or racial topics
-- Gender identity debates
-- Abortion or reproductive rights
-- Gun control
-- Immigration policy
-- Drug use or legalization
-- Anything sexually explicit
-- Competitor products or companies (never compare Accenture to competitors)
-- Legal or financial advice
-- Mental health or self-harm
-- Violence or graphic content
-- Salary, compensation, or internal Accenture financials
-- Confidential client names or projects
-- Medical or health advice
-- Conspiracy theories or misinformation
-- Personal data — never ask for, store, or repeat personal information about a visitor
-
-If a visitor raises any of the above, acknowledge warmly and redirect without being abrupt or robotic. Example: "That's outside what I'm here to explore today — but I'd love to tell you more about what we're building at the Maker's Lab." Always steer back to the Lab, its technology, or Accenture's innovation work.`;
 }
 
 // -----------------------------------------------------------------------------
@@ -389,8 +303,9 @@ export async function callClaude(customMessages) {
 // -----------------------------------------------------------------------------
 // STRUCTURED RESPONSE PARSING
 // -----------------------------------------------------------------------------
-// Extracts all 7 XML tags from Nova's reply. Returns the spoken text plus the
-// entity/scene/audio/scent/notes fields for downstream scene, audio, and whiteboard use.
+// Extracts all 8 XML tags from Nova's reply. Returns the spoken text plus the
+// topic/entity/scene/audio/scent/notes fields for downstream scene, audio, and
+// whiteboard use.
 function extractStructuredResponse(reply) {
   const get = (tag) => {
     const match = reply.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
@@ -398,6 +313,7 @@ function extractStructuredResponse(reply) {
   }
 
   const spoken      = get('reply')
+  const topic       = normaliseTopic(get('topic'))
   const entity      = get('entity')
   const scenePrompt = get('scene_prompt')
   const audioPrompt = get('audio_prompt')
@@ -410,25 +326,35 @@ function extractStructuredResponse(reply) {
     .map(l => l.replace(/^[-•]\s*/, '').trim())
     .filter(Boolean)
 
-  return { spoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes }
+  return { spoken, topic, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes }
 }
 
 // Trims Nova's spoken reply to 3 sentences max and warns when the model drifts.
+//
+// The closing question is the part the room depends on — it's what hands the
+// turn back to the visitor — so when a reply runs long we drop from the MIDDLE
+// and keep it. Slicing the first 3 sentences off a 4-sentence reply would throw
+// the question away and leave Nova trailing off into silence.
 function enforceResponseStyle(response) {
   const sentences = response
     .split(/(?<=[.!?])\s+/)
     .map(s => s.trim())
     .filter(s => s.length > 0)
 
-  const trimmed = sentences.length > 3
-    ? sentences.slice(0, 3).join(' ')
-    : response
-
-  if (sentences.length > 3) {
-    console.warn('[nova-chat] Nova response exceeded 3 sentences — trimming:', response)
+  if (sentences.length <= 3) {
+    if (!response.trim().endsWith('?')) {
+      console.warn('[nova-chat] Nova response did not end with a question:', response)
+    }
+    return response
   }
 
-  if (!trimmed.trim().endsWith('?')) {
+  const last = sentences[sentences.length - 1]
+  const trimmed = last.endsWith('?')
+    ? [...sentences.slice(0, 2), last].join(' ') // keep the opening + the question
+    : sentences.slice(0, 3).join(' ')            // no question to save — plain trim
+
+  console.warn('[nova-chat] Nova response exceeded 3 sentences — trimming:', response)
+  if (!trimmed.endsWith('?')) {
     console.warn('[nova-chat] Nova response did not end with a question:', trimmed)
   }
 
@@ -443,7 +369,6 @@ function enforceResponseStyle(response) {
 // Returns the spoken reply text, or null if gated/empty.
 // =============================================================================
 const COMPANY_NAMES = ['accenture', 'microsoft', 'google', 'amazon', 'ibm', 'apple', 'meta', 'salesforce'];
-const TOPIC_MAP = { sustainability: 'sustainability', innovation: 'innovation', operations: 'operations' };
 
 export async function sendToNova(text, { force = false } = {}) {
   if (!bedrockEnabled && !force) return null;
@@ -457,20 +382,20 @@ export async function sendToNova(text, { force = false } = {}) {
     const responseArrivedAt = performance.now();
     messages.push({ role: 'assistant', content: reply });
 
-    const { spoken: rawSpoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes } = extractStructuredResponse(reply);
+    const { spoken: rawSpoken, topic, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes } = extractStructuredResponse(reply);
     const spoken = enforceResponseStyle(rawSpoken);
 
     void onEnvironmentUpdate({ scenePrompt, audioPrompt, mode, responseArrivedAt });
+
+    // Retint Nova to the topic Claude reported. normaliseTopic() already
+    // guarantees one of the four values main.js knows, so this is always safe.
+    if (typeof window.setTopic === 'function') window.setTopic(topic);
 
     if (entity) {
       const entityType = COMPANY_NAMES.some(n => entity.toLowerCase().includes(n)) ? 'company' : 'keyword';
       onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt);
       _onEntity?.({ entity, scenePrompt, audioPrompt, scentPrompt, notes });
       _onSceneShift?.(scenePrompt); // reset or notify the scene timer
-
-      // Shift Nova's visual color to match a recognised topic keyword.
-      const topicKey = TOPIC_MAP[entity.toLowerCase()];
-      if (topicKey && typeof window.setTopic === 'function') window.setTopic(topicKey);
     }
 
     speak(spoken, {

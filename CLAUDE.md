@@ -11,9 +11,10 @@ The public website is a separate repo (`makers-lab`). Audio lives on the demo PC
 
 - **Brain:** `nova-chat.js` calls Claude Sonnet 4.6 (`global.anthropic.claude-sonnet-4-6`) on AWS Bedrock directly from the browser.
   - Replies are 3 sentences or fewer and end with a question.
-  - The system prompt includes a guardrail topic list and a pre-session client brief fetched from `http://localhost:3001/api/pre-session`.
-  - Replies must include the XML tags `reply`, `entity`, `scene_prompt`, `audio_prompt`, `scent_prompt` and `notes`.
-  - The prompt text still describes an older `<topic>` tag and a "three additional tags" step that overlap with the six-tag format. It needs cleanup.
+  - **The system prompt lives in `nova/prompts/nova-system-prompt.md`**, not in any `.js` file. See `nova/prompts/README.md` for the tag contract and how to test a change. `nova-chat.js` loads it via `prompts/nova-prompt.js` (Vite `?raw`); node scripts read the same `.md` with `fs`.
+  - The prompt carries Nova's persona and the Maker's Lab mission, tone rules, a guardrail topic list, and a pre-session client brief injected at `{{CLIENT_CONTEXT}}` from `http://localhost:3001/api/pre-session`.
+  - Replies must include the XML tags `reply`, `topic`, `entity`, `scene_prompt`, `audio_prompt`, `scent_prompt`, `mode` and `notes`.
+  - `<topic>` is one of `sustainability`, `operations`, `innovation`, `default` and drives `window.setTopic()` / `TOPIC_COLORS` in `main.js`. `normaliseTopic()` forces anything unrecognised to `default`.
 - **Input:** `hold-to-talk.js` is push-to-talk. The first press moves the session IDLE to ACTIVE and opens the Bedrock gate (`enableBedrock`). Nova's voice is the browser Web Speech API.
 - **Session logic:** `shared/session-state.js`.
   - A company mention locks the scene.
