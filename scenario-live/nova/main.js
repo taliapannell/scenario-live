@@ -43,7 +43,8 @@ let activation = 0; // smoothed 0..1 version of novaActive
 const WHITE = new THREE.Color(0xffffff);
 
 // Topic palette. setTopic("sustainability") etc. smoothly retints Nova to one
-// of these. The Claude API's topic detection will call setTopic() later.
+// of these. nova-chat.js calls setTopic() with the <topic> tag Claude returns —
+// the four keys here must stay in step with VALID_TOPICS in prompts/.
 const TOPIC_COLORS = {
   default: 0xa100ff, // Accenture purple
   sustainability: 0x00c9a7, // teal
@@ -605,7 +606,7 @@ window.setNovaActive = (v) => {
 // chosen topic's color. The animation loop drives the tween and repaints Nova's
 // body, edges, and accent particles from `displayColor` each frame.
 //
-// The Claude API topic detection will call this later, e.g. setTopic("operations").
+// Called by nova-chat.js on every reply with Claude's <topic> tag, e.g. setTopic("operations").
 // =============================================================================
 const TOPIC_TWEEN_MS = 800;
 let topicTween = null; // { from: Color, to: Color, start: seconds }

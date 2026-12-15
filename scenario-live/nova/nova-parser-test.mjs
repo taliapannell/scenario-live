@@ -16,6 +16,29 @@ import {
   validateScenePrompt,
 } from './nova-parser.js'
 import { SCENE_PROMPT_CONFIG } from './scene-prompt-config.js'
+import { readFileSync } from 'node:fs'
+import { fileURLToPath } from 'node:url'
+import { dirname, join } from 'node:path'
+import { normaliseTopic, VALID_TOPICS, renderSystemPrompt } from './prompts/build-system-prompt.js'
+
+const here = dirname(fileURLToPath(import.meta.url))
+const PROMPT_TEMPLATE = readFileSync(join(here, 'prompts', 'nova-system-prompt.md'), 'utf8')
+
+// ── enforceResponseStyle (mirrored from nova-chat.js) ───────────────────────
+
+function enforceResponseStyle(response) {
+  const sentences = response
+    .split(/(?<=[.!?])\s+/)
+    .map(s => s.trim())
+    .filter(s => s.length > 0)
+
+  if (sentences.length <= 3) return response
+
+  const last = sentences[sentences.length - 1]
+  return last.endsWith('?')
+    ? [...sentences.slice(0, 2), last].join(' ')
+    : sentences.slice(0, 3).join(' ')
+}
 
 // ── Test harness ─────────────────────────────────────────────────────────────
 
@@ -240,6 +263,74 @@ console.log('\n═══ T8: Ten client topics get compliant environment prompts
     }), true)
     console.log(`  INPUT: ${input}\n  scene_prompt: ${scenePrompt}`)
   }
+}
+
+console.log('\n═══ T9: Topic tag normalisation ═══')
+{
+  // Every value main.js can be handed must be one it has a colour for.
+  for (const t of VALID_TOPICS) {
+    assert(`"${t}" survives normalisation`, normaliseTopic(t), t)
+  }
+  assert('whitespace + case tolerated',       normaliseTopic('  Sustainability \n'),   'sustainability')
+  assert('unknown value → default',           normaliseTopic('finance'),               'default')
+  assert('two values → default',              normaliseTopic('operations, innovation'), 'default')
+  assert('empty tag → default',               normaliseTopic(''),                      'default')
+  assert('missing tag (undefined) → default', normaliseTopic(undefined),               'default')
+
+  // Through the real parser, not just the helper.
+  assert('parser reads a valid topic tag',
+    extractStructuredResponse('<reply>Hi.</reply><topic>OPERATIONS</topic>').topic, 'operations')
+  assert('parser defaults a junk topic tag',
+    extractStructuredResponse('<reply>Hi.</reply><topic>finance</topic>').topic, 'default')
+  assert('parser defaults a missing topic tag',
+    extractStructuredResponse('<reply>Hi.</reply>').topic, 'default')
+
+  // The prompt must still advertise exactly these four values, or Claude and
+  // the parser are working from different lists.
+  for (const t of VALID_TOPICS) {
+    assert(`prompt documents "${t}"`, PROMPT_TEMPLATE.includes(t), true)
+  }
+  assert('prompt names the topic tag', PROMPT_TEMPLATE.includes('<topic>'), true)
+}
+
+console.log('\n═══ T10: Prompt renders and keeps the scene contract in sync ═══')
+{
+  const rendered = renderSystemPrompt(PROMPT_TEMPLATE, {
+    clientName: 'Contoso', industry: 'Energy', contextNotes: 'Exploring robotics',
+  })
+  assert('client brief injected',     rendered, v => v.includes('Contoso') && v.includes('Energy'))
+  assert('no placeholders left over', rendered, v => !/\{\{[A-Z_]+\}\}/.test(v))
+
+  // The prompt tells Nova to use this exact anchor/suffix and validateScenePrompt
+  // then enforces them. If these drift apart the validator silently rewrites
+  // every scene Nova produces, so assert both sides agree.
+  assert('prompt carries the realism anchor', rendered, v => v.includes(SCENE_PROMPT_CONFIG.realismAnchor))
+  assert('prompt carries the style suffix',   rendered, v => v.includes(SCENE_PROMPT_CONFIG.styleSuffix))
+  assert('prompt states the word budget',     rendered, v => v.includes(String(SCENE_PROMPT_CONFIG.maxWords)))
+  for (const word of SCENE_PROMPT_CONFIG.bannedStyleWords) {
+    assert(`prompt bans "${word}"`, rendered.includes(word), true)
+  }
+
+  const briefless = renderSystemPrompt(PROMPT_TEMPLATE, null)
+  assert('no-brief fallback renders', briefless, v => v.includes('No client briefing'))
+}
+
+console.log('\n═══ T11: Over-long replies keep their closing question ═══')
+{
+  // Regression: slicing the first 3 sentences off a 4-sentence reply used to
+  // throw the question away, leaving Nova trailing off with no handback.
+  const fourWithQuestion = 'Nike is pushing toward zero carbon across their supply chain. The harder problem is Tier 2 and Tier 3 suppliers. We build tools right here that close exactly that gap. What is your stake in supply chain sustainability?'
+  const out = enforceResponseStyle(fourWithQuestion)
+  assert('trimmed to 3 sentences', out.split(/(?<=[.!?])\s+/).filter(Boolean).length, 3)
+  assert('still ends on the question', out, v => v.endsWith('What is your stake in supply chain sustainability?'))
+  assert('keeps the opening line',    out, v => v.startsWith('Nike is pushing toward zero carbon'))
+  assert('drops the middle, not the question', out, v => !v.includes('We build tools right here'))
+
+  const threeSentences = 'Days, not weeks. We went from sketch to robot arm in 72 hours. What would you build?'
+  assert('3 sentences pass through untouched', enforceResponseStyle(threeSentences), threeSentences)
+
+  const noQuestion = 'One. Two. Three. Four.'
+  assert('no question to save → plain trim', enforceResponseStyle(noQuestion), 'One. Two. Three.')
 }
 
 console.log(`\n──────────────`)

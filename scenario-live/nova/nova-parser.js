@@ -1,6 +1,7 @@
 import { SCENE_PROMPT_CONFIG } from './scene-prompt-config.js'
-
-const TOPICS = ["sustainability", "operations", "innovation", "default"];
+// Topic values are defined once, next to the prompt that tells Nova to emit
+// them, so the prompt and the parser can never disagree about what is valid.
+import { normaliseTopic } from './prompts/build-system-prompt.js'
 
 const escapeRegExp = (value) => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
 
@@ -105,8 +106,7 @@ export function extractStructuredResponse(reply) {
   const audioPrompt = get('audio_prompt')
   const scentPrompt = get('scent') || get('scent_prompt')
   const mode = get('mode').toLowerCase() === 'dream' ? 'dream' : 'conversation'
-  const topicValue = get('topic').toLowerCase()
-  const topic = TOPICS.includes(topicValue) ? topicValue : 'default'
+  const topic = normaliseTopic(get('topic'))
   const notesRaw = get('notes')
   const notes = notesRaw
     .split('\n')
