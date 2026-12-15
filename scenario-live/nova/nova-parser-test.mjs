@@ -19,7 +19,7 @@ import { SCENE_PROMPT_CONFIG } from './scene-prompt-config.js'
 
 // ── Test harness ─────────────────────────────────────────────────────────────
 
-const DEFAULT_SCENE = `${SCENE_PROMPT_CONFIG.realismAnchor}, calm Maker's Lab interior, exposed brick, oak worktables, soft daylight, wide angle, open center, ${SCENE_PROMPT_CONFIG.styleSuffix}`
+const DEFAULT_SCENE = 'Futuristic Maker\'s Lab in New York City. Industrial loft space with exposed brick and cool graffiti murals. 3D printers actively building objects on workbenches. Robots moving purposefully between workstations. Holographic displays floating mid-air. Chemistry glassware glowing on shelves. Purple ambient lighting. Cinematic depth, immersive atmosphere.'
 
 let pass = 0
 let fail = 0
@@ -64,7 +64,7 @@ const MOCK_GENERIC = `
 
 <entity></entity>
 
-<scene_prompt>calm Maker's Lab interior, exposed brick, oak worktables, soft daylight, wide angle, open center</scene_prompt>
+<scene_prompt>Futuristic Maker's Lab in New York City. Industrial loft space with exposed brick and cool graffiti murals. 3D printers actively building objects on workbenches. Robots moving purposefully between workstations. Holographic displays floating mid-air. Chemistry glassware glowing on shelves. Purple ambient lighting. Cinematic depth, immersive atmosphere.</scene_prompt>
 
 <audio_prompt>The ambient hum of an innovation lab — 3D printers whirring, robotic arms clicking softly, ventilation overhead, muffled city sounds through large windows.</audio_prompt>
 
@@ -117,7 +117,7 @@ console.log('\n═══ T2: Generic greeting (no entity) ═══')
   const r = extractStructuredResponse(MOCK_GENERIC)
   assert('spoken is non-empty',   r.spoken,      v => v.length > 0)
   assert('entity is empty',       r.entity,      '')
-  assert('scenePrompt is the default Maker\'s Lab fallback', r.scenePrompt, DEFAULT_SCENE)
+  assert('scenePrompt is the validated default Maker\'s Lab fallback', r.scenePrompt, validateScenePrompt(DEFAULT_SCENE))
   assert('audioPrompt non-empty', r.audioPrompt, v => v.length > 0)
   assert('scentPrompt non-empty', r.scentPrompt, v => v.length > 0)
   assert('scent falls back to default slot', matchScentScene(r.scentPrompt), 'slot_6')
