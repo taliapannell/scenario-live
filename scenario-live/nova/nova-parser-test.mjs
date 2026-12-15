@@ -10,30 +10,7 @@
 // -----------------------------------------------------------------------------
 
 import { matchScentScene } from './sensory/scent.js'
-
-// ── Parser (mirrored from nova-chat.js) ─────────────────────────────────────
-
-function extractStructuredResponse(reply) {
-  const get = (tag) => {
-    const match = reply.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
-    return match ? match[1].trim() : ''
-  }
-
-  const spoken      = get('reply')
-  const entity      = get('entity')
-  const scenePrompt = get('scene_prompt')
-  const audioPrompt = get('audio_prompt')
-  const scentPrompt = get('scent_prompt')
-  const modeRaw = get('mode').toLowerCase()
-  const mode = modeRaw === 'dream' ? 'dream' : 'conversation'
-  const notesRaw    = get('notes')
-  const notes = notesRaw
-    .split('\n')
-    .map(l => l.replace(/^[-•]\s*/, '').trim())
-    .filter(Boolean)
-
-  return { spoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes }
-}
+import { extractStructuredResponse } from './nova-parser.js'
 
 // ── Test harness ─────────────────────────────────────────────────────────────
 
