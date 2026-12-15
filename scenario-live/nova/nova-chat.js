@@ -26,8 +26,11 @@ import {
   BedrockRuntimeClient,
   InvokeModelCommand,
 } from "@aws-sdk/client-bedrock-runtime";
-import { resetSession, onEntityDetected } from "../shared/session-state.js";
+import { resetSession, onEntityDetected, sessionState } from "../shared/session-state.js";
 import { onEnvironmentUpdate } from "../shared/environment-bridge.js";
+import { extractStructuredResponse } from "./nova-parser.js";
+import { makeDreamContinuation, selectScriptedResponse, selectStallLine } from "./scripted-responses.js";
+import { retryOnceWithTimeout } from "./resilient-request.js";
 // -----------------------------------------------------------------------------
 // CONFIG
 // -----------------------------------------------------------------------------
@@ -57,6 +60,7 @@ const ANTHROPIC_VERSION = "bedrock-2023-05-31";
 // obtained via `aws sts assume-role` and stored in .env. Refresh every ~1 hour.
 const bedrock = new BedrockRuntimeClient({
   region: AWS_REGION,
+  maxAttempts: 1,
   credentials: {
     accessKeyId: AWS_ACCESS_KEY_ID,
     secretAccessKey: AWS_SECRET_ACCESS_KEY,
@@ -66,6 +70,7 @@ const bedrock = new BedrockRuntimeClient({
 
 // Keep replies short — they're spoken aloud, so 2–4 sentences feels natural.
 const MAX_TOKENS = 1024;
+const BEDROCK_TIMEOUT_MS = 60_000;
 
 // Fetches the current pre-session brief from the mock server.
 // Returns null if no brief has been submitted or the fetch fails.
@@ -178,6 +183,8 @@ If a visitor raises any of the above, acknowledge warmly and redirect without be
 // The Claude API is stateless — we resend the full history each turn so Nova
 // remembers the conversation. (System prompt is sent separately, not in here.)
 const messages = [];
+let conversationEpoch = 0;
+let turnQueue = Promise.resolve();
 
 // Callbacks wired by initNovaChat — stored at module scope so sendToNova can
 // reach them without being inside buildDebugUI's closure.
@@ -188,10 +195,29 @@ let _onWord = null;
 // Gate: Bedrock calls are blocked until enableBedrock() is called.
 // Opened on first hold-to-talk press (IDLE → ACTIVE transition).
 let bedrockEnabled = false;
+let fallbackOverride = false;
+let sessionFallbackLatched = false;
+let sessionFallbackReason = "";
+let fallbackStatusElement = null;
+let activeDreamScenePrompt = null;
 
 export function enableBedrock()  { bedrockEnabled = true; }
 export function disableBedrock() { bedrockEnabled = false; }
-export function resetMessages()  { messages.length = 0; }
+export function setFallbackOverride(enabled) {
+  fallbackOverride = Boolean(enabled);
+  console.info(`[nova-fallback] ${new Date().toISOString()} operator override ${fallbackOverride ? "ON" : "OFF"}`);
+  updateFallbackStatus();
+}
+
+export function resetMessages() {
+  messages.length = 0;
+  conversationEpoch++;
+  fallbackOverride = false;
+  sessionFallbackLatched = false;
+  sessionFallbackReason = "";
+  activeDreamScenePrompt = null;
+  updateFallbackStatus();
+}
 
 // Returns recent conversation as a readable string for context-aware scene generation
 export function getCurrentConversationContext() {
@@ -207,6 +233,20 @@ export function setSceneShiftCallback(fn) { _onSceneShift = fn }
 // Expose for dev-console use (so devs can test without pressing the button).
 if (typeof window !== 'undefined') {
   window.enableBedrock = () => { bedrockEnabled = true; console.log('[nova] Bedrock enabled.'); };
+}
+
+function isFallbackActive() {
+  return fallbackOverride || sessionFallbackLatched;
+}
+
+function updateFallbackStatus() {
+  if (!fallbackStatusElement) return;
+  const state = fallbackOverride
+    ? "FORCED FALLBACK"
+    : sessionFallbackLatched
+      ? "FALLBACK UNTIL SESSION RESET"
+      : "LIVE (AUTO)";
+  fallbackStatusElement.textContent = `Mode: ${state}`;
 }
 
 // -----------------------------------------------------------------------------
@@ -360,7 +400,10 @@ function speak(text, { onStart, onEnd, onWord } = {}) {
 // a Uint8Array we decode and JSON.parse — same content[] shape as the public API.
 // Exported so sceneTimer can call Claude for auto-shift generation.
 // Pass customMessages to use a one-off message list; omit to use the live conversation.
-export async function callClaude(customMessages) {
+export async function callClaude(customMessages, { onRetry, validateResponse } = {}) {
+  if (isFallbackActive()) {
+    throw new Error("Bedrock is disabled while scripted fallback is active");
+  }
   const preSession = await fetchPreSessionData();
   const systemPrompt = buildSystemPrompt(preSession);
 
@@ -376,41 +419,26 @@ export async function callClaude(customMessages) {
     }),
   });
 
-  const response = await bedrock.send(command);
-  const data = JSON.parse(new TextDecoder().decode(response.body));
-
-  // The reply is in content[]; concatenate any text blocks.
-  return data.content
-    .filter((block) => block.type === "text")
-    .map((block) => block.text)
-    .join("");
-}
-
-// -----------------------------------------------------------------------------
-// STRUCTURED RESPONSE PARSING
-// -----------------------------------------------------------------------------
-// Extracts all 7 XML tags from Nova's reply. Returns the spoken text plus the
-// entity/scene/audio/scent/notes fields for downstream scene, audio, and whiteboard use.
-function extractStructuredResponse(reply) {
-  const get = (tag) => {
-    const match = reply.match(new RegExp(`<${tag}>([\\s\\S]*?)<\\/${tag}>`, 'i'))
-    return match ? match[1].trim() : ''
-  }
-
-  const spoken      = get('reply')
-  const entity      = get('entity')
-  const scenePrompt = get('scene_prompt')
-  const audioPrompt = get('audio_prompt')
-  const scentPrompt = get('scent_prompt')
-  const modeRaw = get('mode').toLowerCase()
-  const mode = modeRaw === 'dream' ? 'dream' : 'conversation'
-  const notesRaw    = get('notes')
-  const notes = notesRaw
-    .split('\n')
-    .map(l => l.replace(/^[-•]\s*/, '').trim())
-    .filter(Boolean)
-
-  return { spoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes }
+  return retryOnceWithTimeout(async (signal) => {
+    const response = await bedrock.send(command, { abortSignal: signal });
+    const data = JSON.parse(new TextDecoder().decode(response.body));
+    if (!Array.isArray(data.content)) {
+      throw new Error("Bedrock response did not contain a content array");
+    }
+    const text = data.content
+      .filter((block) => block.type === "text" && typeof block.text === "string")
+      .map((block) => block.text)
+      .join("");
+    if (!text.trim()) throw new Error("Bedrock response did not contain text");
+    validateResponse?.(text);
+    return text;
+  }, {
+    timeoutMs: BEDROCK_TIMEOUT_MS,
+    onRetry: async (error) => {
+      console.warn(`[nova-chat] Bedrock attempt 1 failed; retrying once: ${error.message}`);
+      await onRetry?.(error);
+    },
+  });
 }
 
 // Trims Nova's spoken reply to 3 sentences max and warns when the model drifts.
@@ -443,24 +471,96 @@ function enforceResponseStyle(response) {
 // Returns the spoken reply text, or null if gated/empty.
 // =============================================================================
 const COMPANY_NAMES = ['accenture', 'microsoft', 'google', 'amazon', 'ibm', 'apple', 'meta', 'salesforce'];
-const TOPIC_MAP = { sustainability: 'sustainability', innovation: 'innovation', operations: 'operations' };
+const TOPIC_MAP = { sustainability: 'sustainability', innovation: 'innovation', operations: 'operations', default: 'default' };
+
+function firstMentionedCompany() {
+  for (const message of messages) {
+    if (message.role !== "user") continue;
+    const company = COMPANY_NAMES.find((name) =>
+      new RegExp(`\\b${name}\\b`, "i").test(message.content)
+    );
+    if (company) return company[0].toUpperCase() + company.slice(1);
+  }
+  return null;
+}
+
+function logFallback(reason, event) {
+  console.warn(`[nova-fallback] ${new Date().toISOString()} ${event}; reason: ${reason}`);
+}
 
 export async function sendToNova(text, { force = false } = {}) {
   if (!bedrockEnabled && !force) return null;
   const trimmed = text?.trim();
   if (!trimmed) return null;
 
+  const epoch = conversationEpoch;
+  const turn = turnQueue.then(() => epoch === conversationEpoch ? runTurn(trimmed, epoch) : null);
+  turnQueue = turn.catch(() => {});
+  return turn;
+}
+
+async function runTurn(trimmed, epoch) {
   messages.push({ role: 'user', content: trimmed });
 
   try {
-    const reply = await callClaude();
+    let reply;
+    let parsed;
+    let fallbackReason = "";
+
+    if (isFallbackActive()) {
+      fallbackReason = fallbackOverride ? "operator override" : sessionFallbackReason;
+    } else {
+      try {
+        reply = await callClaude(undefined, {
+          onRetry: () => {
+            if (epoch !== conversationEpoch) return;
+            speak(selectStallLine(), {
+              onStart: () => _onSpeaking?.(true),
+              onEnd: () => _onSpeaking?.(false),
+            });
+          },
+          validateResponse: (responseText) => {
+            parsed = extractStructuredResponse(responseText);
+            if (!parsed.spoken) throw new Error("Bedrock response is missing a usable <reply> tag");
+          },
+        });
+        if (isFallbackActive()) {
+          fallbackReason = fallbackOverride ? "operator override" : sessionFallbackReason;
+        }
+      } catch (error) {
+        if (epoch !== conversationEpoch) return null;
+        sessionFallbackLatched = true;
+        sessionFallbackReason = error.message || "Bedrock request failed after retry";
+        fallbackReason = sessionFallbackReason;
+        logFallback(fallbackReason, "automatic switch to scripted replies");
+        updateFallbackStatus();
+      }
+    }
+
+    if (fallbackReason) {
+      const scripted = selectScriptedResponse(trimmed);
+      reply = activeDreamScenePrompt && scripted.topic === "default"
+        ? makeDreamContinuation(activeDreamScenePrompt)
+        : scripted.response;
+      parsed = extractStructuredResponse(reply);
+      if (!parsed.spoken) throw new Error(`Scripted ${scripted.topic} response is missing <reply>`);
+      if (!sessionState.entityLocked) {
+        parsed.entity = firstMentionedCompany() || parsed.entity;
+      }
+      logFallback(fallbackReason, `scripted ${scripted.topic} response`);
+    }
+
+    if (epoch !== conversationEpoch) return null;
     const responseArrivedAt = performance.now();
     messages.push({ role: 'assistant', content: reply });
 
-    const { spoken: rawSpoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes } = extractStructuredResponse(reply);
+    const { spoken: rawSpoken, entity, scenePrompt, audioPrompt, scentPrompt, mode, notes, topic } = parsed;
     const spoken = enforceResponseStyle(rawSpoken);
 
-    void onEnvironmentUpdate({ scenePrompt, audioPrompt, mode, responseArrivedAt });
+    activeDreamScenePrompt = mode === "dream" && scenePrompt ? scenePrompt : null;
+    if (!(fallbackReason && sessionState.entityLocked)) {
+      void onEnvironmentUpdate({ scenePrompt, audioPrompt, mode, responseArrivedAt });
+    }
 
     if (entity) {
       const entityType = COMPANY_NAMES.some(n => entity.toLowerCase().includes(n)) ? 'company' : 'keyword';
@@ -469,7 +569,7 @@ export async function sendToNova(text, { force = false } = {}) {
       _onSceneShift?.(scenePrompt); // reset or notify the scene timer
 
       // Shift Nova's visual color to match a recognised topic keyword.
-      const topicKey = TOPIC_MAP[entity.toLowerCase()];
+      const topicKey = topic !== 'default' ? topic : TOPIC_MAP[entity.toLowerCase()];
       if (topicKey && typeof window.setTopic === 'function') window.setTopic(topicKey);
     }
 
@@ -481,7 +581,8 @@ export async function sendToNova(text, { force = false } = {}) {
 
     return spoken;
   } catch (err) {
-    console.error('[nova-chat] Bedrock error:', err);
+    if (epoch !== conversationEpoch) return null;
+    console.error('[nova-chat] Could not produce a response:', err);
     throw err;
   }
 }
@@ -511,6 +612,13 @@ function buildDebugUI() {
   panel.innerHTML = `
     <div id="nova-log" style="font:12px/1.4 monospace; color:#d9c7ff; max-height:160px;
          overflow:auto; margin-bottom:8px; white-space:pre-wrap;"></div>
+    <div style="display:flex; align-items:center; gap:8px; margin-bottom:8px; color:#f5d8ff; font:12px sans-serif;">
+      <span id="nova-fallback-status">Mode: LIVE (AUTO)</span>
+      <button id="nova-fallback-on" style="padding:5px 8px; border:0; border-radius:5px;
+        background:#6b3b91; color:#fff; cursor:pointer;">Fallback ON</button>
+      <button id="nova-fallback-off" style="padding:5px 8px; border:0; border-radius:5px;
+        background:#3a2d58; color:#fff; cursor:pointer;">Fallback OFF</button>
+    </div>
     <div style="display:flex; gap:6px;">
       <input id="nova-input" type="text" placeholder="Say something to Nova… (debug)"
         style="flex:1; padding:8px; border-radius:6px; border:1px solid #6a4aa0;
@@ -531,6 +639,10 @@ function buildDebugUI() {
   const sendBtn = panel.querySelector("#nova-send");
   const interruptBtn = panel.querySelector("#nova-interrupt");
   const log = panel.querySelector("#nova-log");
+  fallbackStatusElement = panel.querySelector("#nova-fallback-status");
+  const fallbackOnBtn = panel.querySelector("#nova-fallback-on");
+  const fallbackOffBtn = panel.querySelector("#nova-fallback-off");
+  updateFallbackStatus();
 
   const print = (who, text) => {
     if (!text) return;
@@ -578,6 +690,8 @@ function buildDebugUI() {
     print("system", "⏹ Nova interrupted.");
     input.focus();
   });
+  fallbackOnBtn.addEventListener("click", () => setFallbackOverride(true));
+  fallbackOffBtn.addEventListener("click", () => setFallbackOverride(false));
   input.addEventListener("keydown", (e) => {
     if (e.key === "Enter") send();
   });

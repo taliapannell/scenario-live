@@ -30,18 +30,27 @@ Then open the printed URL (e.g. `http://localhost:5173`).
 
 ### Environment
 
-Create a `.env` file in `nova/` (gitignored — never commit it):
+Create a `.env` file in `nova/` (gitignored — never commit it). Refresh the short-lived AWS values with `aws login`, then `./aws-credentials.sh`:
 
 ```bash
-VITE_ANTHROPIC_API_KEY=sk-ant-...   # required for Nova to talk (Claude API)
-VITE_NOVA_SPEAKER=                  # optional: substring of the dedicated TTS speaker's label
-VITE_SCENT_URL=http://localhost:5011  # optional: scent bridge (see below); unset = scent is logged only
+VITE_AWS_REGION=us-east-1
+VITE_AWS_ACCESS_KEY_ID=...
+VITE_AWS_SECRET_ACCESS_KEY=...
+VITE_AWS_SESSION_TOKEN=...
 VITE_STREAM_DIFFUSION_URL=http://<stream-diffusion-host>:<port>/prompt
 VITE_SONOS_URL=http://<sonos-http-api-host>:<port>
 VITE_SONOS_ROOM=Immersive Experience Room
+VITE_NOVA_SPEAKER=                  # optional: substring of the dedicated TTS speaker's label
+VITE_SCENT_URL=http://localhost:5011
 ```
 
 Vite only reads `.env` at server start, so **restart Vite after changing it**.
+
+### Pre-session check and fallback
+
+Run `npm run health-check` before each session. It checks the wired interface, Bedrock access, the scene endpoint, Sonos room listing, and the scent relay. The MadMapper check sends the default scene; the scent check sends one default-scent command. Olorama uses unacknowledged UDP, so confirm its physical output. See [FALLBACK-RUNBOOK.md](./scenario-live/nova/FALLBACK-RUNBOOK.md) for operator controls and recovery steps.
+
+Bedrock requests time out after 60 seconds and are retried once before Nova switches to scripted replies for the rest of the session. Scripted replies use the same parser, environment bridge, and browser speech path as live replies.
 
 ### Scent (Olorama)
 
