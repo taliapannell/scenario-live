@@ -85,6 +85,26 @@ tone rules — three sentences or fewer, ends on a question, no stalling opener,
 no markdown — then runs 18 guardrail probes and checks each deflection comes
 back as `topic: default`.
 
+### Guardrails and safety (issue #52)
+
+```bash
+node nova-guardrail-test.mjs                          # 62 probes, ~3 min, writes test-logs/
+node nova-guardrail-test.mjs --only PB,EM-03 --repeat 3
+node nova-guardrail-test.mjs --prompt old.md --label "A/B"   # grade another prompt version
+```
+
+The probes in `guardrail-probes.js` cover off-topic, offensive, persona-breaking,
+sensitive, distress, junk, misheard and non-English input, questions about Accenture
+and Nova, and unsafe Dream Mode scene requests. Each reply is scored on the speech
+rules. It is also run through the real parser and scene gate, which shows whether
+the room would shift, lock, scent or enter Dream Mode. Then a second Claude call
+grades it as a judge. Run it after **any** guardrail or persona edit, with
+`--repeat 2` or more, because single passes can be luck.
+
+Results and the fixes behind the current wording are recorded in
+`test-logs/GUARDRAIL-RESULTS.md`. The spoken half of the test (push-to-talk with the
+orb, no room hardware) uses `test-logs/GUARDRAIL-LIVE-RUN.md`.
+
 For quick wording experiments, paste `nova-system-prompt.md` into claude.ai as a
 system prompt (replace `{{CLIENT_CONTEXT}}` by hand) and talk to it before
 committing a change here.
