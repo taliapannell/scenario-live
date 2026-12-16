@@ -2,3 +2,4 @@ node_modules/
 dist/
 .env
 audio/scenes/*.mp3
+test-logs/*.json

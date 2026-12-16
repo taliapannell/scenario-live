@@ -35,6 +35,8 @@ import { buildSystemPrompt } from "./prompts/nova-prompt.js";
 import { makeDreamContinuation, selectScriptedResponse, selectStallLine } from "./scripted-responses.js";
 import { retryOnceWithTimeout } from "./resilient-request.js";
 import {
+  COMPANY_NAMES,
+  classifyEntity,
   shouldApplyConversationSceneShift,
 } from "./nova-parser.js";
 // -----------------------------------------------------------------------------
@@ -390,8 +392,6 @@ function enforceResponseStyle(response) {
 // force: true bypasses the bedrockEnabled gate — used only by the debug panel.
 // Returns the spoken reply text, or null if gated/empty.
 // =============================================================================
-const COMPANY_NAMES = ['accenture', 'microsoft', 'google', 'amazon', 'ibm', 'apple', 'meta', 'salesforce'];
-
 function firstMentionedCompany() {
   for (const message of messages) {
     if (message.role !== "user") continue;
@@ -497,7 +497,7 @@ async function runTurn(trimmed, epoch) {
     if (typeof window.setTopic === 'function') window.setTopic(topic);
 
     if (entity && shouldUpdateEnvironment && mode !== "dream") {
-      const entityType = COMPANY_NAMES.some(n => entity.toLowerCase().includes(n)) ? 'company' : 'keyword';
+      const entityType = classifyEntity(entity);
       onEntityDetected(entity, entityType, scenePrompt, audioPrompt, scentPrompt);
       _onEntity?.({ entity, scenePrompt, audioPrompt, scentPrompt, notes });
     }

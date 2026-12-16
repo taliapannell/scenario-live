@@ -100,7 +100,14 @@ export function extractStructuredResponse(reply) {
     return match ? match[1].trim() : ''
   }
 
-  const spoken = get('reply')
+  // Nova occasionally drops the <reply> wrapper but still emits every other tag
+  // (seen on a guest repeating the same question). Without this, the empty
+  // reply fails validation and nova-chat.js latches scripted fallback for the
+  // rest of the session. Only rescue it when the rest of the contract is there —
+  // text with no tags at all is still treated as unusable.
+  const leadingText = reply.split(/<(?:topic|entity|scene_prompt|audio_prompt|scent_prompt|scent|mode|notes)>/i)[0].trim()
+  const hasOtherTags = leadingText.length < reply.trim().length
+  const spoken = get('reply') || (hasOtherTags && !/<\/?reply>/i.test(leadingText) ? leadingText : '')
   const entity = get('entity')
   const scenePrompt = validateScenePrompt(get('scene_prompt'))
   const audioPrompt = get('audio_prompt')
@@ -118,4 +125,15 @@ export function extractStructuredResponse(reply) {
 
 export function shouldApplyConversationSceneShift(entity, scenePrompt, shiftCount, maxShifts) {
   return Boolean(entity && scenePrompt && shiftCount < maxShifts)
+}
+
+// Entities that lock the scene for the rest of the session (see
+// onEntityDetected in shared/session-state.js). Anything else is a keyword and
+// only spends one of the session's maxShifts. Lives here, not in nova-chat.js,
+// so node test scripts can reason about the room without importing Vite code.
+export const COMPANY_NAMES = ['accenture', 'microsoft', 'google', 'amazon', 'ibm', 'apple', 'meta', 'salesforce']
+
+export function classifyEntity(entity) {
+  const lower = (entity || '').toLowerCase()
+  return COMPANY_NAMES.some((name) => lower.includes(name)) ? 'company' : 'keyword'
 }

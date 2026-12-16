@@ -160,6 +160,24 @@ console.log('\n═══ T3: Missing tags (graceful degradation) ═══')
   assert('notes is empty array',        r.notes.length, 0)
 }
 
+console.log('\n═══ T3b: <reply> wrapper dropped, other tags present ═══')
+{
+  // Seen in the #52 guardrail run: third repeat of "What is this place?"
+  const r = extractStructuredResponse(`Every machine in this room gets used. What brought you in today?
+
+<topic>default</topic>
+<entity></entity>
+<scene_prompt>quiet innovation lab interior, oak worktables</scene_prompt>
+<audio_prompt>Faint hum of equipment.</audio_prompt>
+<scent_prompt>Warm timber</scent_prompt>
+<mode>conversation</mode>
+<notes>
+</notes>`)
+  assert('leading text becomes spoken', r.spoken, 'Every machine in this room gets used. What brought you in today?')
+  assert('other tags still parse', r.audioPrompt, 'Faint hum of equipment.')
+  assert('tags-only reply stays empty', extractStructuredResponse('<topic>default</topic><entity></entity>').spoken, '')
+}
+
 console.log('\n═══ T4: Bullet variant (• instead of -) stripped correctly ═══')
 {
   const r = extractStructuredResponse(MOCK_BULLET_VARIANTS)
